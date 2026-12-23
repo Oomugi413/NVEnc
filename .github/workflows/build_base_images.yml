@@ -68,7 +68,7 @@ jobs:
           context: ./
           file: ${{ env.DOCKER_FILE }}
           push: true
-          tags: ${{ env.IMAGE_REPO }}:${{ matrix.dockerimg }}
+          tags: ${{ steps.prep.outputs.image_repo }}:${{ matrix.dockerimg }}
           build-args: |
             FFMPEG_DLL_REPO=${{ env.FFMPEG_DLL_REPO }}
             FFMPEG_DLL_REF=${{ env.FFMPEG_DLL_REF }}
