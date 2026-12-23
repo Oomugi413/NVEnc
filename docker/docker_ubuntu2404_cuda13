@@ -1,8 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Keep the CUDA 13.3 toolchain for native sm_120 code, while pinning the
-# runtime NVRTC used by NVEncC to the CUDA 12.9 series.
-ARG NVENCC_CUDA_VERSION=13.3.0
+ARG NVENCC_CUDA_VERSION=12.9.1
 FROM nvidia/cuda:${NVENCC_CUDA_VERSION}-devel-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive \
@@ -57,8 +55,6 @@ RUN apt-get update \
       xxd \
       xz-utils \
       yasm \
-      cuda-nvrtc-12-9 \
-      cuda-nvrtc-dev-12-9 \
     && python3 -m pip install --break-system-packages --no-cache-dir --upgrade meson \
     && test -f /usr/local/cuda/include/npp.h \
     && test -f /usr/local/cuda/include/nvrtc.h \
@@ -70,8 +66,6 @@ RUN apt-get update \
     && test -f /usr/local/cuda/lib64/libnppc_static.a \
     && test -f /usr/local/cuda/lib64/libculibos.a \
     && test -f /usr/local/cuda/lib64/stubs/libcuda.so \
-    && test -e /usr/local/cuda-12.9/targets/x86_64-linux/lib/libnvrtc.so \
-    && test -e /usr/local/cuda-12.9/targets/x86_64-linux/lib/libnvrtc-builtins.so \
     && rm -rf /var/lib/apt/lists/*
 
 # Pin cargo-c to the version already proven by the RTX 50 standalone build.
@@ -100,9 +94,14 @@ RUN cd "${BUILD_SCRIPTS_DIR}/ffmpeg_dll" \
     && bash ./build_ffmpeg_dll.sh --skip-src-archive --disable-pgo \
     && test -f "${FFMPEG_PREFIX}/lib/pkgconfig/libavutil.pc"
 
+# Meson passes LDFLAGS to nvcc, which rejects GCC's -Wl,--strip-all.
 RUN cd "${BUILD_SCRIPTS_DIR}/ffmpeg_dll" \
     && export NUMBER_OF_PROCESSORS="$(nproc)" \
-    && bash ./build_libvmaf.sh --skip-src-archive \
+    && sed -i '/BUILD_LDFLAGS=/s/-Wl,--strip-all //g' ./build_libvmaf.sh \
+    && (bash ./build_libvmaf.sh --enable-cuda --skip-src-archive || { \
+        cat x64/vmaf/libvmaf/build/meson-logs/meson-log.txt >&2 || true; \
+        exit 1; \
+    }) \
     && test -f "${VMAF_PREFIX}/lib/pkgconfig/libvmaf.pc"
 
 # Keep the same NVEncC plugin/header support as docker_ubuntu2004_cuda11.
@@ -121,6 +120,5 @@ RUN mkdir -p "${NVENC_HEADER_DIR}" \
 ENV FFMPEG_PREFIX=${FFMPEG_PREFIX}
 ENV VMAF_PREFIX=${VMAF_PREFIX}
 ENV NVENC_HEADER_DIR=${NVENC_HEADER_DIR}
-ENV LD_LIBRARY_PATH=/usr/local/cuda-12.9/targets/x86_64-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64
 
 WORKDIR /work
