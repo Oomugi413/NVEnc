@@ -30,7 +30,6 @@ jobs:
       VAPOURSYNTH_HEADERS_URL: https://github.com/vapoursynth/vapoursynth/archive/refs/tags/R72.tar.gz
       VSHIP_REPO: https://codeberg.org/Line-fr/Vship.git
       VSHIP_TAG: v5.0.0
-      NVENCC_FFMPEG_VERSION: '8.1.2'
 
     steps:
       - name: Prepare image name
@@ -79,6 +78,5 @@ jobs:
             VAPOURSYNTH_HEADERS_URL=${{ env.VAPOURSYNTH_HEADERS_URL }}
             VSHIP_REPO=${{ env.VSHIP_REPO }}
             VSHIP_TAG=${{ env.VSHIP_TAG }}
-            NVENCC_FFMPEG_VERSION=${{ env.NVENCC_FFMPEG_VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
