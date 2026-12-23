@@ -202,30 +202,18 @@ static bool rtgmcNoiseDenoiserUsesNLMeans(VppRtgmcNoiseDenoiser denoiser) {
 
 static RGY_ERR rtgmcWaitEvents(cudaStream_t stream, const std::vector<RGYCudaEvent> &waitEvents) {
     for (const auto& waitEvent : waitEvents) {
-        if (waitEvent() != nullptr) {
-            const auto sts = err_to_rgy(cudaStreamWaitEvent(stream, waitEvent(), 0));
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
+        const auto sts = waitEvent.waitOnStream(stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
         }
     }
     return RGY_ERR_NONE;
 }
 
 static RGY_ERR rtgmcRecordEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 
@@ -584,6 +572,7 @@ RGY_ERR NVEncFilterRtgmc::initRetouchCompFilters(const std::shared_ptr<NVEncFilt
         param->degrain.mode = modes[i];
         param->degrain.stage = VppDegrainStage::TR1;
         param->zeroCopyCache = true;
+        param->compactAnalysisLuma = prm->reuseOutputFrames;
         auto sts = filter->init(param, m_pLog);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to initialize retouch helper %s: %s.\n"),
@@ -897,13 +886,13 @@ void NVEncFilterRtgmc::attachStoredCompReferences(RGYFrameInfo *frame, std::vect
     }
     if (pending->backward && rtgmcGetAttachedComp(frame, RGYRtgmcCompDirection::Backward, 1) == nullptr) {
         frame->dataList.push_back(pending->backward);
-        if (wait_events && pending->backwardEvent() != nullptr) {
+        if (wait_events && pending->backwardEvent.valid()) {
             wait_events->push_back(pending->backwardEvent);
         }
     }
     if (pending->forward && rtgmcGetAttachedComp(frame, RGYRtgmcCompDirection::Forward, 1) == nullptr) {
         frame->dataList.push_back(pending->forward);
-        if (wait_events && pending->forwardEvent() != nullptr) {
+        if (wait_events && pending->forwardEvent.valid()) {
             wait_events->push_back(pending->forwardEvent);
         }
     }
@@ -996,7 +985,7 @@ const RGYFrameInfo *NVEncFilterRtgmc::findCachedSourceFrame(const RGYFrameInfo *
     if (!cached) {
         return nullptr;
     }
-    if (wait_events && cached->event() != nullptr) {
+    if (wait_events && cached->event.valid()) {
         wait_events->push_back(cached->event);
     }
     return &cached->frame->frame;
@@ -1265,7 +1254,7 @@ void NVEncFilterRtgmc::attachStoredEdiReference(RGYFrameInfo *frame, std::vector
         return;
     }
     frame->dataList.push_back(pending->edi);
-    if (wait_events && pending->event() != nullptr) {
+    if (wait_events && pending->event.valid()) {
         wait_events->push_back(pending->event);
     }
 }
@@ -1352,11 +1341,11 @@ RGY_ERR NVEncFilterRtgmc::runBorderCopy(RGYFrameInfo *pOutputFrame, const RGYFra
         }
         prevEvent = planeEvent;
         planeWaitEvents.clear();
-        if (prevEvent() != nullptr) {
+        if (prevEvent.valid()) {
             planeWaitEvents.push_back(prevEvent);
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pInputFrame);
@@ -1408,7 +1397,7 @@ RGY_ERR NVEncFilterRtgmc::storeNoiseReference(const RGYFrameInfo *baseFrame, RGY
         return RGY_ERR_MEMORY_ALLOC;
     }
     std::vector<RGYCudaEvent> copyWaitEvents;
-    if (diffEvent() != nullptr) {
+    if (diffEvent.valid()) {
         copyWaitEvents.push_back(diffEvent);
     }
     RGYCudaEvent copyEvent;
@@ -1480,6 +1469,9 @@ RGY_ERR NVEncFilterRtgmc::initFilters(const std::shared_ptr<NVEncFilterParamRtgm
         childParam->frameOut = currentFrame;
         childParam->baseFps = currentFps;
         childParam->bOutOverwrite = false;
+        if (auto degrain = std::dynamic_pointer_cast<NVEncFilterParamDegrain>(childParam)) {
+            degrain->compactAnalysisLuma = prm->reuseOutputFrames;
+        }
         auto sts = filter->init(childParam, m_pLog);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -1801,10 +1793,13 @@ RGY_ERR NVEncFilterRtgmc::initFilters(const std::shared_ptr<NVEncFilterParamRtgm
         prm->frameOut.height = prm->frameIn.height;
     }
     prm->baseFps = currentFps;
-    auto sts = AllocFrameBuf(prm->frameOut, RGY_RTGMC_MAX_OUT_FRAMES);
+    auto sts = AllocFrameBuf(prm->frameOut, prm->reuseOutputFrames ? 1 : RGY_RTGMC_MAX_OUT_FRAMES);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocateoutput buffer: %s.\n"), get_err_mes(sts));
         return sts;
+    }
+    if (prm->reuseOutputFrames) {
+        m_frameBuf.resize(RGY_RTGMC_MAX_OUT_FRAMES);
     }
     for (int i = 0; i < RGY_CSP_PLANES[m_frameBuf[0]->frame.csp]; i++) {
         prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
@@ -1822,6 +1817,7 @@ RGY_ERR NVEncFilterRtgmc::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
     m_sharedAnalysisMode = prm->sharedAnalysisMode;
     close();
     m_param = prm;
+    m_sourceCache.resize(std::max<size_t>(1, prm->sourceCacheFrames));
     sts = initFilters(prm);
     if (sts != RGY_ERR_NONE) {
         close();
@@ -1854,7 +1850,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return RGY_ERR_NONE;
         }
         auto waits = addWaitEvents;
-        if (baseRef && baseRef->event() != nullptr) {
+        if (baseRef && baseRef->event.valid()) {
             waits.push_back(baseRef->event);
         }
         int outNum = 0;
@@ -1893,7 +1889,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return sts;
         }
         std::vector<RGYCudaEvent> addWaitEvents;
-        if (diffEvent() != nullptr) {
+        if (diffEvent.valid()) {
             addWaitEvents.push_back(diffEvent);
         }
         for (int i = 0; i < diffOutNum; i++) {
@@ -1927,7 +1923,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         return sts;
     }
     std::vector<RGYCudaEvent> diffWaitEvents;
-    if (sourceEvent() != nullptr) {
+    if (sourceEvent.valid()) {
         diffWaitEvents.push_back(sourceEvent);
     }
 
@@ -1943,7 +1939,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
     RGYCudaEvent adjustedEvent;
     if (pass.correctionSpatialPrepass) {
         std::vector<RGYCudaEvent> adjustWaitEvents;
-        if (diffEvent() != nullptr) {
+        if (diffEvent.valid()) {
             adjustWaitEvents.push_back(diffEvent);
         }
         sts = rtgmcRunFilterWithEvents(pass.correctionSpatialPrepass.get(), diffOutFrames[0], adjustedOutFrames, &adjustedOutNum, stream, adjustWaitEvents, &adjustedEvent);
@@ -1959,7 +1955,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
     }
 
     std::vector<RGYCudaEvent> addWaitEvents;
-    if (adjustedEvent() != nullptr) {
+    if (adjustedEvent.valid()) {
         addWaitEvents.push_back(adjustedEvent);
     }
     if (pass.fusedCorrectionApply) {
@@ -1967,7 +1963,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             copyFramePropWithoutRes(adjustedOutFrames[i], pInputFrame);
             ppOutputFrames[(*pOutputFrameNum)++] = adjustedOutFrames[i];
         }
-        if (event && adjustedEvent() != nullptr) {
+        if (event && adjustedEvent.valid()) {
             *event = adjustedEvent;
         }
     } else if (pass.correctionTemporalFilter) {
@@ -1992,7 +1988,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
             return sts;
         }
         addWaitEvents.clear();
-        if (degrainEvent() != nullptr) {
+        if (degrainEvent.valid()) {
             addWaitEvents.push_back(degrainEvent);
         }
         for (int i = 0; i < degrainOutNum; i++) {
@@ -2015,7 +2011,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         int enhanceOutNum = 0;
         RGYFrameInfo *enhanceOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
         RGYCudaEvent enhanceEvent;
-        auto enhanceWaitEvents = (event && (*event)() != nullptr) ? std::vector<RGYCudaEvent>{ *event } : std::vector<RGYCudaEvent>();
+        auto enhanceWaitEvents = (event && event->valid()) ? std::vector<RGYCudaEvent>{ *event } : std::vector<RGYCudaEvent>();
         sts = rtgmcRunFilterWithEvents(pass.correctionEnhance.get(), ppOutputFrames[0], enhanceOutFrames, &enhanceOutNum, stream, enhanceWaitEvents, &enhanceEvent);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2024,7 +2020,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPass(int stageIdx, RGYFrameInf
         for (int i = 0; i < enhanceOutNum; i++) {
             ppOutputFrames[(*pOutputFrameNum)++] = enhanceOutFrames[i];
         }
-        if (event && enhanceEvent() != nullptr) {
+        if (event && enhanceEvent.valid()) {
             *event = enhanceEvent;
         }
     }
@@ -2064,7 +2060,7 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPasses(int firstStage, int las
             stageInFrames[i] = stageOutFrames[i];
         }
         stageWaitEvents.clear();
-        if (stageEvent() != nullptr) {
+        if (stageEvent.valid()) {
             stageWaitEvents.push_back(stageEvent);
         }
     }
@@ -2072,14 +2068,14 @@ RGY_ERR NVEncFilterRtgmc::runSourceMatchCorrectionPasses(int firstStage, int las
     for (int i = 0; i < stageInNum; i++) {
         ppOutputFrames[i] = stageInFrames[i];
     }
-    if (event && stageEvent() != nullptr) {
+    if (event && stageEvent.valid()) {
         *event = stageEvent;
     }
     return RGY_ERR_NONE;
 }
 
 static std::vector<RGYCudaEvent> rtgmcPropagateWaitEvents(const std::vector<RGYCudaEvent> &wait_events, const RGYCudaEvent &event) {
-    if (event() != nullptr) {
+    if (event.valid()) {
         return { event };
     }
     return wait_events;
@@ -2146,14 +2142,14 @@ RGY_ERR NVEncFilterRtgmc::runNestedFilter(size_t filterIdx, RGYFrameInfo *pInput
         const auto attachedNoise = rtgmcGetAttachedNoise(pInputFrame);
         if (attachedNoise && attachedNoise->frame() && attachedNoise->frame()->ptr[0]) {
             noiseFrame = attachedNoise->frame();
-            if (attachedNoise->event()() != nullptr) {
+            if (attachedNoise->event().valid()) {
                 addWaitEvents.push_back(attachedNoise->event());
             }
         } else {
             auto noiseRef = findNoiseReference(pInputFrame);
             if (noiseRef && noiseRef->frame && noiseRef->frame->frame.ptr[0]) {
                 noiseFrame = &noiseRef->frame->frame;
-                if (noiseRef->event() != nullptr) {
+                if (noiseRef->event.valid()) {
                     addWaitEvents.push_back(noiseRef->event);
                 }
             }
@@ -2300,7 +2296,7 @@ RGY_ERR NVEncFilterRtgmc::runNestedFilter(size_t filterIdx, RGYFrameInfo *pInput
             const auto baseRef = findPostLimitBaseReference(pInputFrame);
             if (baseRef && baseRef->frame) {
                 retouch->setSpatialLimitBaseFrame(&baseRef->frame->frame);
-                if (baseRef->event() != nullptr) {
+                if (baseRef->event.valid()) {
                     repairWaitEvents.push_back(baseRef->event);
                 }
             } else if (m_enablePostTR2Limit) {
@@ -2371,16 +2367,46 @@ void NVEncFilterRtgmc::eraseAnalyzeOutputUnusedFrameData(RGYFrameInfo *frame) {
 RGY_ERR NVEncFilterRtgmc::captureIntermediateFrame(const RGYFrameInfo *frame, cudaStream_t stream,
     const std::vector<RGYCudaEvent>& waitEvents) {
     if (!m_captureIntermediate || !frame || !frame->ptr[0]) return RGY_ERR_NONE;
-    auto buf = getSharedFrameBuffer(frame);
-    if (!buf) return RGY_ERR_MEMORY_ALLOC;
+    std::shared_ptr<CUFrameBuf> buf;
     RGYCudaEvent captured;
-    const auto sts = rtgmcCopyFrameWithEvent(&buf->frame, frame, stream, waitEvents, &captured);
-    if (sts != RGY_ERR_NONE) return sts;
-    copyFramePropWithoutRes(&buf->frame, frame);
+    const auto edi = rtgmcGetAttachedEdi(frame);
+    if (edi && edi->sourcePtr0() == frame->ptr[0] && edi->frame() && edi->frame()->ptr[0]
+        && !cmpFrameInfoCspResolution(edi->frame(), frame) && edi->frame()->bitdepth == frame->bitdepth
+        && edi->frame()->inputFrameId == frame->inputFrameId && edi->frame()->timestamp == frame->timestamp) {
+        // EDI出力と同じ画素を保持するバッファをUCFの中間画像にも使う。
+        buf = edi->frameRef();
+        auto sts = rtgmcWaitEvents(stream, waitEvents);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = rtgmcRecordEvent(stream, &captured);
+        if (sts != RGY_ERR_NONE) return sts;
+    } else {
+        buf = getSharedFrameBuffer(frame);
+        if (!buf) return RGY_ERR_MEMORY_ALLOC;
+        const auto sts = rtgmcCopyFrameWithEvent(&buf->frame, frame, stream, waitEvents, &captured);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
+    // EDIの実体へ参照を戻すと自己参照になるため、捕捉時の付帯情報は別に持つ。
     auto info = buf->frame;
+    copyFramePropWithoutRes(&info, frame);
     info.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(buf));
-    m_capturedIntermediates.push_back({ buf, info, captured });
+    m_capturedIntermediates.push_back({ buf, std::move(info), captured });
     return RGY_ERR_NONE;
+}
+
+RGYFrameInfo *NVEncFilterRtgmc::getOutputFrame(int index) {
+    auto& slot = m_frameBuf[index];
+    if (!slot) {
+        auto frame = std::make_unique<CUFrameBuf>(m_frameBuf.front()->frame);
+        frame->releasePtr();
+        frame->frame.dataList.clear();
+        const auto sts = frame->alloc();
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate RTGMC output frame: %s.\n"), get_err_mes(sts));
+            return nullptr;
+        }
+        slot = std::move(frame);
+    }
+    return &slot->frame;
 }
 
 RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -2395,8 +2421,9 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
             return RGY_ERR_UNKNOWN;
         }
         const int outputIndex = m_outputBufferIndex;
+        auto pOut = getOutputFrame(outputIndex);
+        if (!pOut) return RGY_ERR_MEMORY_ALLOC;
         m_outputBufferIndex = (m_outputBufferIndex + 1) % (int)m_frameBuf.size();
-        auto pOut = &m_frameBuf[outputIndex]->frame;
         auto err = finalOutputWritten ? RGY_ERR_NONE : copyFinalOutput(pOut, pInputFrame, stream, wait_events, event);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to copyfinal output: %s.\n"), get_err_mes(err));
@@ -2428,15 +2455,20 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
 
     const auto prm = std::dynamic_pointer_cast<NVEncFilterParamRtgmc>(m_param);
     // TR2有効時の遅延/drain経路は今回の対象外とし、末尾がRep2だけの場合に限定する。
-    auto directOutput = filterIdx == RTGMC_FILTER_POST_TR2_SHIMMER_REPAIR && prm && !prm->rtgmc.border
+    const bool canWriteDirect = filterIdx == RTGMC_FILTER_POST_TR2_SHIMMER_REPAIR && prm && !prm->rtgmc.border
         && prm->rtgmc.tr2.delta <= 0 && !m_filters[RTGMC_FILTER_POST_TR2_LIMIT]
         && prm->rtgmc.lossless != 1 && !m_filters[RTGMC_FILTER_ADD_NOISE2]
         && m_pendingOutputFrames.size() < m_frameBuf.size()
-        && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES)
-        ? &m_frameBuf[m_outputBufferIndex]->frame : nullptr;
+        && (storePending || *pOutputFrameNum < RGY_RTGMC_MAX_OUT_FRAMES);
+    auto directOutput = canWriteDirect ? getOutputFrame(m_outputBufferIndex) : nullptr;
+    if (canWriteDirect && !directOutput) return RGY_ERR_MEMORY_ALLOC;
+    std::shared_ptr<CUFrameBuf> ediDirectBuf;
+    if (filterIdx == RTGMC_FILTER_EDI && pInputFrame && pInputFrame->ptr[0] && m_ediSideDataFramePool) {
+        ediDirectBuf = m_ediSideDataFramePool->acquire(pInputFrame);
+    }
     int childOutFrameNum = 0;
     RGYFrameInfo *childOutFrames[RGY_RTGMC_MAX_OUT_FRAMES] = { 0 };
-    childOutFrames[0] = directOutput;
+    childOutFrames[0] = directOutput ? directOutput : (ediDirectBuf ? &ediDirectBuf->frame : nullptr);
     RGYCudaEvent childEvent;
     auto sts = runNestedFilter(filterIdx, pInputFrame, childOutFrames, &childOutFrameNum, stream, wait_events, &childEvent);
     if (sts != RGY_ERR_NONE) {
@@ -2445,7 +2477,17 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
     const bool directWritten = directOutput && childOutFrameNum == 1 && childOutFrames[0] == directOutput;
     if (directWritten && event) *event = childEvent;
     auto childWaitEvents = rtgmcPropagateWaitEvents(wait_events, childEvent);
+    // ediDirectBuf->frame.dataListに自身へのshared_ptrを入れると自己参照になるため、
+    // 下流に渡す付帯情報だけを別RGYFrameInfoに分離して持つ。
+    RGYFrameInfo ediDirectOutInfo;
     for (int i = 0; i < childOutFrameNum; i++) {
+        const bool ediDirectWritten = (filterIdx == RTGMC_FILTER_EDI && ediDirectBuf && childOutFrames[i] == &ediDirectBuf->frame);
+        if (ediDirectWritten) {
+            ediDirectOutInfo = ediDirectBuf->frame;
+            ediDirectOutInfo.dataList.clear();
+            ediDirectBuf->frame.dataList.clear();
+            childOutFrames[i] = &ediDirectOutInfo;
+        }
         propagateRtgmcInternalFrameData(childOutFrames[i], pInputFrame);
         if (filterIdx == RTGMC_FILTER_ANALYZE) {
             eraseAnalyzeOutputUnusedFrameData(childOutFrames[i]);
@@ -2454,7 +2496,7 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
         attachStoredEdiReference(childOutFrames[i], &nextWaitEvents);
         if (filterIdx == RTGMC_FILTER_NOISE) {
             auto noiseWaitEvents = wait_events;
-            if (childEvent() != nullptr) {
+            if (childEvent.valid()) {
                 noiseWaitEvents.push_back(childEvent);
             }
             sts = storeNoiseReference(pInputFrame, childOutFrames[i], stream, noiseWaitEvents);
@@ -2466,13 +2508,19 @@ RGY_ERR NVEncFilterRtgmc::runThrough(size_t filterIdx, RGYFrameInfo *pInputFrame
             // Rep1/Rep2 and retouch do not yet expose a stable explicit ref-input API.
             // Keep the edi reference on the frame itself so those workers can switch to it
             // (or to a future direct API) without touching the nested chain again.
-            RGYCudaEvent ediRefEvent;
-            sts = attachEdiReference(childOutFrames[i], stream, childWaitEvents, &ediRefEvent);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
-            if (ediRefEvent() != nullptr) {
-                nextWaitEvents.push_back(ediRefEvent);
+            if (ediDirectWritten) {
+                auto frameData = std::make_shared<RGYFrameDataRtgmcEdi>(ediDirectBuf, childOutFrames[i]->ptr[0]);
+                childOutFrames[i]->dataList.push_back(frameData);
+                storeEdiReference(childOutFrames[i], frameData, childEvent);
+            } else {
+                RGYCudaEvent ediRefEvent;
+                sts = attachEdiReference(childOutFrames[i], stream, childWaitEvents, &ediRefEvent);
+                if (sts != RGY_ERR_NONE) {
+                    return sts;
+                }
+                if (ediRefEvent.valid()) {
+                    nextWaitEvents.push_back(ediRefEvent);
+                }
             }
             sts = updateCompReferenceStore(childOutFrames[i], stream, childWaitEvents);
             if (sts != RGY_ERR_NONE) {
@@ -2564,7 +2612,7 @@ RGY_ERR NVEncFilterRtgmc::drainFrom(size_t filterIdx, RGYFrameInfo **ppOutputFra
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (ediRefEvent() != nullptr) {
+                if (ediRefEvent.valid()) {
                     nextWaitEvents.push_back(ediRefEvent);
                 }
                 sts = updateCompReferenceStore(childOutFrames[i], stream, childWaitEvents);
@@ -2689,6 +2737,12 @@ RGY_ERR NVEncFilterRtgmc::filter(RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOut
 RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
     *pOutputFrameNum = 0;
+    const auto prm = std::dynamic_pointer_cast<NVEncFilterParamRtgmc>(m_param);
+    if (prm && prm->reuseOutputFrames && m_pendingOutputFrames.empty()) {
+        // KFMは次回の呼び出し前に同じストリームで出力の消費を投入する。
+        // 未返却のドレイン出力がないときは先頭から再利用できる。
+        m_outputBufferIndex = 0;
+    }
     if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
         m_draining = true;
         if (!m_pendingOutputFrames.empty()) {
@@ -2699,7 +2753,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
                 auto intermediate = std::move(m_pendingIntermediateInputs.front());
                 m_pendingIntermediateInputs.pop_front();
                 std::vector<RGYCudaEvent> intWaitEvents;
-                if (intermediate.event() != nullptr) {
+                if (intermediate.event.valid()) {
                     intWaitEvents.push_back(intermediate.event);
                 }
                 auto sts = runThrough(RTGMC_FILTER_TR1, &intermediate.frameInfo, ppOutputFrames, pOutputFrameNum, stream, intWaitEvents, event, false);
@@ -2728,7 +2782,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
         }
         chainInputFrame = &m_borderFrame->frame;
         chainWaitEvents.clear();
-        if (borderEvent() != nullptr) {
+        if (borderEvent.valid()) {
             chainWaitEvents.push_back(borderEvent);
         }
     }
@@ -2764,7 +2818,7 @@ RGY_ERR NVEncFilterRtgmc::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
             auto intermediate = std::move(m_pendingIntermediateInputs.front());
             m_pendingIntermediateInputs.pop_front();
             std::vector<RGYCudaEvent> intWaitEvents = chainWaitEvents;
-            if (intermediate.event() != nullptr) {
+            if (intermediate.event.valid()) {
                 intWaitEvents.push_back(intermediate.event);
             }
             sts = runThrough(RTGMC_FILTER_TR1, &intermediate.frameInfo, ppOutputFrames, pOutputFrameNum, stream, intWaitEvents, event, false);

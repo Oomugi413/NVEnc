@@ -138,6 +138,9 @@ _BINARY_VPP_FILTER_FILE(rgy_filter_overlay_cl);
 #if ENCODER_QSV
 _BINARY_VPP_FILTER_FILE(rgy_filter_onnx_cl);
 #endif
+#if ENCODER_QSV || ENCODER_VCEENC || ENCODER_MPP
+_BINARY_VPP_FILTER_FILE(rgy_filter_hdr10plus_gen_cl);
+#endif
 _BINARY_VPP_FILTER_FILE(rgy_filter_pad_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_resize_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_ssim_cl);
@@ -158,6 +161,7 @@ _BINARY_VPP_FILTER_FILE(rgy_filter_finedehalo_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_hqdering_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_guidedfilter_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_clahe_cl);
+_BINARY_VPP_FILTER_FILE(rgy_filter_mosquitonr_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_dehaze_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_warpsharp_cl);
 _BINARY_VPP_FILTER_FILE(rgy_filter_vinverse_cl);
@@ -271,6 +275,9 @@ static const RGYResourceData RGY_RESOURCE_DATA[] = {
 #if ENCODER_QSV
     { _T("EXE_DATA"), _T("RGY_FILTER_ONNX_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_onnx_cl) },
 #endif
+#if ENCODER_QSV || ENCODER_VCEENC || ENCODER_MPP
+    { _T("EXE_DATA"), _T("RGY_FILTER_HDR10PLUS_GEN_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_hdr10plus_gen_cl) },
+#endif
     { _T("EXE_DATA"), _T("RGY_FILTER_PAD_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_pad_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_RESIZE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_resize_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_SSIM_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_ssim_cl) },
@@ -291,6 +298,7 @@ static const RGYResourceData RGY_RESOURCE_DATA[] = {
     { _T("EXE_DATA"), _T("RGY_FILTER_HQDERING_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_hqdering_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_GUIDEDFILTER_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_guidedfilter_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_CLAHE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_clahe_cl) },
+    { _T("EXE_DATA"), _T("RGY_FILTER_MOSQUITONR_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_mosquitonr_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_DEHAZE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_dehaze_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_WARPSHARP_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_warpsharp_cl) },
     { _T("EXE_DATA"), _T("RGY_FILTER_VINVERSE_CL"), _BINARY_VPP_FILTER_FILE(rgy_filter_vinverse_cl) },

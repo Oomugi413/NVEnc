@@ -61,6 +61,8 @@ static constexpr int KFM_MAX_OUTPUT_FRAMES = 16;
 static constexpr int KFM_UCF_NOISE_LIMIT_NMIN = 1;
 static constexpr int KFM_UCF_NOISE_LIMIT_RANGE = 128;
 static constexpr int KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY = 2;
+// UCFのbefore60/after60レーンが要求範囲の後ろに投入するsource数 (レーンの出力の遅延)。
+static constexpr int KFM_UCF_LANE_FEED_LOOKAHEAD = 2;
 // UCFの需要駆動RTGMCが短い巻き戻しを行える余裕を残す。
 // 512フレーム保持は1080iで数GBの常駐を招くため、realtime+の履歴余裕2個分に抑える。
 static constexpr int KFM_UCF_LAZY_SOURCE_CACHE_MARGIN = KFM_REALTIMEPLUS_SOURCE_CACHE_MARGIN * 2;
@@ -147,8 +149,40 @@ static bool kfmUseLazyCombeMask() {
 }
 
 static bool kfmUcfNoGaussForTest() {
+    // 既定はGaussあり (QSVEnc/VCEEncと同じ)。Gaussなしはnoise和が常に0になり、
+    // UCFのnoise判定が働かなくなるため、テスト時に NVENC_KFM_UCF_NO_GAUSS=1 で明示した場合だけ使う。
     const char *env = std::getenv("NVENC_KFM_UCF_NO_GAUSS");
-    return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+static bool kfmUcfConstantNoiseNeedsNoRtgmc() {
+    // Gaussなしではnoiseが定数Nとなり、noise和は0でUCFの前後レーンを選ばない。
+    // field_diffによるCLEAN_1への上書きに隠れない大きなdiffも与え、将来の判定変更時は省略を止める。
+    RGYKFM::UCFNoiseMeta meta;
+    meta.srcw = meta.srch = 64;
+    meta.srcUVw = meta.srcUVh = 32;
+    meta.noisew = 56;
+    meta.noiseh = 24;
+    meta.noiseUVw = 28;
+    meta.noiseUVh = 12;
+    RGYKFM::DecombUCFParam param;
+    for (const auto diff : { uint64_t(0), std::numeric_limits<uint64_t>::max() / 4 }) {
+        RGYKFM::NoiseResult results[2] = {};
+        for (auto& result : results) {
+            result.diff0 = result.diff1 = diff;
+        }
+        for (const bool second : { false, true }) {
+            try {
+                const auto result = RGYKFM::CalcDecombUCF(&meta, &param, results, results, second);
+                if (result != RGYKFM::DECOMB_UCF_CLEAN_1 && result != RGYKFM::DECOMB_UCF_CLEAN_2) {
+                    return false;
+                }
+            } catch (...) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool kfmUseFusedUcfPreprocess() {
@@ -246,30 +280,18 @@ static std::string kfmStageDumpName(const char *stage) {
 
 static RGY_ERR kfmWaitEvents(cudaStream_t stream, const std::vector<RGYCudaEvent> &waitEvents) {
     for (const auto& waitEvent : waitEvents) {
-        if (waitEvent() != nullptr) {
-            const auto sts = err_to_rgy(cudaStreamWaitEvent(stream, waitEvent(), 0));
-            if (sts != RGY_ERR_NONE) {
-                return sts;
-            }
+        const auto sts = waitEvent.waitOnStream(stream);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
         }
     }
     return RGY_ERR_NONE;
 }
 
 static RGY_ERR kfmRecordEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto sts = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 
@@ -291,7 +313,7 @@ static RGY_ERR kfmCopyFrame(RGYFrameInfo *dst, const RGYFrameInfo *src, const vo
     cudaStream_t stream, const std::vector<RGYCudaEvent>& waits, RGYCudaEvent *event) {
     auto sts = kfmWaitEvents(stream, waits);
     if (sts != RGY_ERR_NONE) return sts;
-    sts = copyFrameAsync(dst, src, stream);
+    sts = run_kfm_copy_frame(dst, src, stream);
     return sts == RGY_ERR_NONE ? kfmRecordEvent(stream, event) : sts;
 }
 
@@ -354,6 +376,8 @@ NVEncFilterKfm::NVEncFilterKfm() :
     m_nrFilter(),
     m_analyzer(),
     m_kfmFramePool(),
+    m_kfmSourceSlab(),
+    m_kfmSourceSlabUsed(0),
     m_kfmSourceSlotFree(),
     m_kfmSourceSlotRetired(),
     m_sourceCache(),
@@ -367,6 +391,9 @@ NVEncFilterKfm::NVEncFilterKfm() :
     m_ucfNoiseResultCache(),
     m_pendingUcfNoiseDump(),
     m_staticFlag(),
+    m_staticFlagCacheKey(),
+    m_staticFlagCacheEvent(),
+    m_staticFlagCacheValid(false),
     m_staticWorkFrames(),
     m_analyzeFlags(),
     m_pendingFMCounts(),
@@ -390,6 +417,7 @@ NVEncFilterKfm::NVEncFilterKfm() :
     m_switchFlagWork(),
     m_switchFlagWorkEvent(),
     m_containsCombeCount(),
+    m_containsCombeReadbackPool(),
     m_fpResult(nullptr),
     m_fpFMCount(nullptr),
     m_fpTimecode(nullptr),
@@ -523,7 +551,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feed(const RGYFrameInfo *frame, cudaStream
     }
 
     std::vector<RGYCudaEvent> cacheWaitEvents;
-    if (rtgmcEvent() != nullptr) {
+    if (rtgmcEvent.valid()) {
         cacheWaitEvents.push_back(rtgmcEvent);
     }
     for (int i = 0; i < rtgmcOutNum; i++) {
@@ -532,7 +560,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feed(const RGYFrameInfo *frame, cudaStream
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        if (cacheEvent() != nullptr) {
+        if (cacheEvent.valid()) {
             m_cacheCopyEvent = cacheEvent;
         }
         if (cachedFrames) {
@@ -655,7 +683,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::ensureRange(int n60begin, int n60end, cuda
             return RGY_ERR_MORE_DATA;
         }
         std::vector<RGYCudaEvent> waitEvents;
-        if (source->event() != nullptr) {
+        if (source->event.valid()) {
             waitEvents.push_back(source->event);
         }
         uint64_t intermediateGeneration = 0;
@@ -698,13 +726,26 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feedIntermediatesOnly(int sourceBegin, int
             return RGY_ERR_NONE;
         }
     }
+    // 中間データは解析段の遅延分(KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY)だけ遅れて出る。また、before60/after60レーンは
+    // 出力の遅延のため、要求範囲の後ろKFM_UCF_LANE_FEED_LOOKAHEAD個のsourceまで投入し、その中間データも要求する。
+    // sourceEndで止めると、これらの中間データが出ず、従来経路(ensureDeint60IntermediateForSource)が
+    // deint60をcoldからpriming込みで通常実行して作り直すことになり、Gaussありで大きく低速化していた。
+    // 後続のsourceがそろっている分だけ、解析段のみで先まで投入しておく (そろわない分は従来経路で作られる)。
+    int feedEnd = sourceEnd;
+    while (feedEnd < sourceEnd + KFM_UCF_LANE_FEED_LOOKAHEAD + KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY) {
+        const auto *source = m_owner->findSourceByIndexExact(feedEnd);
+        if (!source || !source->frame || !source->frame->frame.ptr[0]) {
+            break;
+        }
+        feedEnd++;
+    }
     m_rtgmc->resetTemporalState();
     m_rtgmc->setAnalysisOnly(true);
     auto sts = RGY_ERR_NONE;
-    for (int sourceIndex = primeStart; sourceIndex < sourceEnd && sts == RGY_ERR_NONE; sourceIndex++) {
+    for (int sourceIndex = primeStart; sourceIndex < feedEnd && sts == RGY_ERR_NONE; sourceIndex++) {
         const auto *source = m_owner->findSourceByIndexExact(sourceIndex);
         std::vector<RGYCudaEvent> waitEvents;
-        if (source->event() != nullptr) {
+        if (source->event.valid()) {
             waitEvents.push_back(source->event);
         }
         sts = feed(&source->frame->frame, stream, waitEvents);
@@ -725,7 +766,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::feedHot(cudaStream_t stream) {
         return RGY_ERR_NONE;
     }
     std::vector<RGYCudaEvent> waitEvents;
-    if (source->event() != nullptr) {
+    if (source->event.valid()) {
         waitEvents.push_back(source->event);
     }
     uint64_t intermediateGeneration = 0;
@@ -794,7 +835,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::cacheFrame(const RGYFrameInfo *frame, cuda
             char_to_tstring(m_stage).c_str(), entry.n60, sourceIndex, frame->inputFrameId);
         return RGY_ERR_INVALID_CALL;
     }
-    if (source->event() != nullptr) {
+    if (source->event.valid()) {
         mergeWaitEvents.push_back(source->event);
     }
 
@@ -809,12 +850,12 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::cacheFrame(const RGYFrameInfo *frame, cuda
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (staticEvent() != nullptr) {
+    if (staticEvent.valid()) {
         mergeWaitEvents.push_back(staticEvent);
     }
     if (m_dumpStaticFlag) {
         sts = m_owner->dumpStageFrame("static-flag", &m_owner->m_staticFlag->frame, sourceIndex, stream,
-            (staticEvent() != nullptr) ? std::vector<RGYCudaEvent>{ staticEvent } : mergeWaitEvents);
+            (staticEvent.valid()) ? std::vector<RGYCudaEvent>{ staticEvent } : mergeWaitEvents);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -824,12 +865,12 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::cacheFrame(const RGYFrameInfo *frame, cuda
         m_owner->AddMessage(RGY_LOG_ERROR, _T("failed to merge/cache KFM %s frame: %s.\n"), char_to_tstring(m_stage).c_str(), get_err_mes(sts));
         return sts;
     }
-    if (event && entry.event() != nullptr) {
+    if (event && entry.event.valid()) {
         *event = entry.event;
     }
     m_owner->writeFrameInfoDump(m_stage, &entry.frame->frame);
     sts = m_owner->dumpStageFrame(m_stage, &entry.frame->frame, entry.n60, stream,
-        (entry.event() != nullptr) ? std::vector<RGYCudaEvent>{ entry.event } : std::vector<RGYCudaEvent>());
+        (entry.event.valid()) ? std::vector<RGYCudaEvent>{ entry.event } : std::vector<RGYCudaEvent>());
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -842,7 +883,7 @@ RGY_ERR NVEncFilterKfm::KfmRtgmcLane::cacheFrame(const RGYFrameInfo *frame, cuda
 const NVEncFilterKfm::KfmCachedDeint60 *NVEncFilterKfm::KfmRtgmcLane::find(int n60, std::vector<RGYCudaEvent> *wait_events) const {
     for (auto it = m_cache.rbegin(); it != m_cache.rend(); ++it) {
         if (it->n60 == n60) {
-            if (wait_events && it->event() != nullptr) {
+            if (wait_events && it->event.valid()) {
                 wait_events->push_back(it->event);
             }
             return &(*it);
@@ -998,6 +1039,65 @@ std::shared_ptr<CUFrameBuf> NVEncFilterKfm::acquireKfmFrame(const RGYFrameInfo& 
     return frame;
 }
 
+std::shared_ptr<CUFrameBuf> NVEncFilterKfm::allocKfmSourceFrame(RGYFrameInfo info, uchar4 **clean) {
+    int deviceId = 0;
+    int textureAlignment = 0;
+    int texturePitchAlignment = 0;
+    if (cudaGetDevice(&deviceId) != cudaSuccess
+        || cudaDeviceGetAttribute(&textureAlignment, cudaDevAttrTextureAlignment, deviceId) != cudaSuccess
+        || cudaDeviceGetAttribute(&texturePitchAlignment, cudaDevAttrTexturePitchAlignment, deviceId) != cudaSuccess
+        || textureAlignment <= 0 || texturePitchAlignment <= 0) {
+        return acquireKfmFrame(info, _T("padded source cache"));
+    }
+
+    info.mem_type = RGY_MEM_TYPE_GPU;
+    info.singleAlloc = false;
+    // 4:2:0の色差は上下2行の余白を持つため、中央のviewもテクスチャ境界に揃える。
+    const int pitchAlignment = std::max({ 128, texturePitchAlignment, textureAlignment / 2 });
+    size_t offsets[RGY_MAX_PLANES] = {};
+    size_t frameBytes = 0;
+    const int planes = RGY_CSP_PLANES[info.csp];
+    for (int i = 0; i < planes; i++) {
+        const auto plane = getPlane(&info, (RGY_PLANE)i);
+        info.pitch[i] = ALIGN(plane.width * bytesPerPix(info.csp), pitchAlignment);
+        offsets[i] = ALIGN(frameBytes, (size_t)textureAlignment);
+        frameBytes = offsets[i] + (size_t)info.pitch[i] * plane.height;
+    }
+    frameBytes = ALIGN(frameBytes, (size_t)textureAlignment);
+
+    // 判定値も入力と同じ寿命なので、フレームごとの追加確保を避ける。
+    // 一括確保が使えない場合は判定値の保存を省略し、スーパー画像を直接計算する。
+    const size_t cleanOffset = frameBytes;
+    const int height = info.height - 2 * KFM_SOURCE_VPAD;
+    if (clean && info.csp == RGY_CSP_YV12 && info.width >= 16 && height >= 16 && !(info.width & 7) && !(height & 7)) {
+        const size_t sizeY = (size_t)(info.width >> 2) * (height >> 2);
+        frameBytes = ALIGN(frameBytes + sizeY * 3 / 2 * sizeof(uchar4), (size_t)textureAlignment);
+    }
+
+    // WDDMでは確保単位の端数が積み重なるため、複数フレームの全平面を同じ領域に詰める。
+    constexpr size_t framesPerSlab = 8;
+    if (!m_kfmSourceSlab || m_kfmSourceSlabUsed + frameBytes > m_kfmSourceSlab->nSize - (textureAlignment - 1)) {
+        auto slab = std::make_shared<CUMemBuf>(framesPerSlab * frameBytes + textureAlignment - 1, "KfmSourceSlot");
+        if (slab->alloc() != RGY_ERR_NONE) {
+            return acquireKfmFrame(info, _T("padded source cache"));
+        }
+        m_kfmSourceSlabUsed = 0;
+        m_kfmSourceSlab = std::move(slab);
+    }
+
+    const auto slabBase = ALIGN(reinterpret_cast<uintptr_t>(m_kfmSourceSlab->ptr), (uintptr_t)textureAlignment);
+    auto *base = reinterpret_cast<uint8_t *>(slabBase) + m_kfmSourceSlabUsed;
+    for (int i = 0; i < planes; i++) {
+        info.ptr[i] = base + offsets[i];
+    }
+    if (clean && cleanOffset < frameBytes) *clean = reinterpret_cast<uchar4 *>(base + cleanOffset);
+    m_kfmSourceSlabUsed += frameBytes;
+    return std::shared_ptr<CUFrameBuf>(new CUFrameBuf(info), [slab = m_kfmSourceSlab](CUFrameBuf *frame) {
+        frame->releasePtr();
+        delete frame;
+    });
+}
+
 std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceSlot(const RGYFrameInfo& sourceInfo) {
     collectRetiredKfmSourceSlots();
     auto matchSlot = [&sourceInfo](const std::shared_ptr<KfmSourceSlot>& slot) {
@@ -1010,6 +1110,7 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
         auto slot = std::move(*pooled);
         m_kfmSourceSlotFree.erase(pooled);
         slot->readyEvent.reset();
+        slot->cleanReady.reset();
         slot->sourceFrame->frame.dataList.clear();
         slot->paddedFrame->frame.dataList.clear();
         return slot;
@@ -1017,7 +1118,11 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
 
     auto paddedInfo = sourceInfo;
     paddedInfo.height += KFM_SOURCE_VPAD * 2;
-    auto paddedFrame = acquireKfmFrame(paddedInfo, _T("padded source cache"));
+    auto slot = std::make_shared<KfmSourceSlot>();
+    const auto prm = std::dynamic_pointer_cast<NVEncFilterParamKfm>(m_param);
+    const bool cacheClean = prm && (prm->kfm.mode == VppKfmMode::VFR || prm->kfm.mode == VppKfmMode::P24)
+        && prm->kfm.timing != VppKfmTiming::Strict && kfmUseFusedCleanSuper();
+    auto paddedFrame = allocKfmSourceFrame(paddedInfo, cacheClean ? &slot->clean : nullptr);
     if (!paddedFrame) {
         return nullptr;
     }
@@ -1049,7 +1154,6 @@ std::shared_ptr<NVEncFilterKfm::KfmSourceSlot> NVEncFilterKfm::acquireKfmSourceS
             delete frame;
         });
 
-    auto slot = std::make_shared<KfmSourceSlot>();
     slot->paddedFrame = paddedFrame;
     slot->sourceFrame = sourceFrame;
     return slot;
@@ -1062,7 +1166,7 @@ RGY_ERR NVEncFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slo
     slot->sourceFrame->frame.dataList.clear();
     slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
-    auto sts = kfmRecordEvent(stream, &slot->readyEvent);
+    auto sts = slot->readyEvent.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         sts = err_to_rgy(cudaStreamSynchronize(stream));
         if (sts != RGY_ERR_NONE) {
@@ -1107,6 +1211,8 @@ void NVEncFilterKfm::clearKfmSourceSlotPool(bool wait) {
     }
     m_kfmSourceSlotRetired.clear();
     m_kfmSourceSlotFree.clear();
+    m_kfmSourceSlab.reset();
+    m_kfmSourceSlabUsed = 0;
 }
 
 RGY_ERR NVEncFilterKfm::trimSourceCache(cudaStream_t stream) {
@@ -1205,6 +1311,7 @@ RGYFrameInfo *NVEncFilterKfm::nextWorkFrame() {
 }
 
 RGY_ERR NVEncFilterKfm::initAnalyzer(const NVEncFilterParamKfm& prm) {
+    invalidateStaticFlagCache();
     flushUcfNoiseResultDump();
     RGYKFM::KFMAnalyzeParam analyzeParam;
     analyzeParam.pastCycles = prm.kfm.pastCycles;
@@ -1440,8 +1547,25 @@ RGY_ERR NVEncFilterKfm::initRtgmc(const std::shared_ptr<NVEncFilterParamKfm>& pr
     rtgmcParam->timebase = prm->timebase;
     rtgmcParam->bOutOverwrite = false;
     rtgmcParam->sharedAnalysisMode = sharedAnalysisMode;
-    // 有限窓の再投入で返却済みEDI画像を再利用する。
-    rtgmcParam->ediPoolResetRetainFrames = branchNrEnabled(*prm) ? 16 : 0;
+    rtgmcParam->reuseOutputFrames = prm->kfm.ucf;
+    if (rtgmcParam->rtgmc.noise.noiseProcess == 0 && rtgmcParam->rtgmc.sourceMatch == 0
+        && rtgmcParam->rtgmc.inputType == 0 && rtgmcParam->rtgmc.lossless == 0) {
+        // 原画を参照するのはEDIまで。KFMのプリセットでは手前の探索前処理と動き解析の半径が
+        // それぞれ最大2フィールドなので、ドレインと非同期判定の余裕を含めても16入力で収まる。
+        rtgmcParam->sourceCacheFrames = 16;
+    }
+    // 有限窓の再投入(deint60のreset)で返却済みEDI画像を再利用する。
+    // 1080p 8bit YUV420の64画像分を上限予算とし、高解像度・高ビット深度では
+    // 同程度のVRAM使用量になるよう保持枚数を減らす。
+    constexpr size_t ediPoolRetainBudget = (size_t)64 * 1920 * 1080 * 3 / 2;
+    size_t ediFrameBytes = 0;
+    const int bytesPerSample = std::max(1, (RGY_CSP_BIT_DEPTH[rtgmcParam->frameIn.csp] + 7) / 8);
+    for (int iplane = 0; iplane < RGY_CSP_PLANES[rtgmcParam->frameIn.csp]; iplane++) {
+        const auto plane = getPlane(&rtgmcParam->frameIn, (RGY_PLANE)iplane);
+        ediFrameBytes += (size_t)plane.width * plane.height * bytesPerSample;
+    }
+    rtgmcParam->ediPoolResetRetainFrames = std::max<size_t>(1,
+        std::min<size_t>(64, ediPoolRetainBudget / std::max<size_t>(1, ediFrameBytes)));
 
     rtgmc = std::make_unique<NVEncFilterRtgmc>();
     auto sts = rtgmc->init(rtgmcParam, m_pLog);
@@ -1526,47 +1650,6 @@ RGY_ERR NVEncFilterKfm::initNrFilter(const std::shared_ptr<NVEncFilterParamKfm>&
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterKfm::padSourceFrame(RGYFrameInfo *pPaddedFrame, const RGYFrameInfo *pSourceFrame,
-    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event, bool sourceInPaddedFrame) {
-    if (!pPaddedFrame || !pSourceFrame) {
-        return RGY_ERR_INVALID_CALL;
-    }
-    if (pPaddedFrame->csp != pSourceFrame->csp || pPaddedFrame->width != pSourceFrame->width) {
-        return RGY_ERR_INVALID_PARAM;
-    }
-
-    auto sts = kfmWaitEvents(stream, wait_events);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    const auto planes = RGY_CSP_PLANES[pPaddedFrame->csp];
-    for (int iplane = 0; iplane < planes; iplane++) {
-        auto dst = getPlane(pPaddedFrame, (RGY_PLANE)iplane);
-        const auto src = getPlane(pSourceFrame, (RGY_PLANE)iplane);
-        const int vpad = (dst.height - src.height) >> 1;
-        if (dst.width != src.width || dst.height != src.height + vpad * 2 || vpad <= 0) {
-            AddMessage(RGY_LOG_ERROR, _T("invalid KFM padded source plane size (plane %d, src %dx%d, dst %dx%d).\n"),
-                iplane, src.width, src.height, dst.width, dst.height);
-            return RGY_ERR_INVALID_PARAM;
-        }
-        sts = sourceInPaddedFrame
-            ? run_kfm_padv_inplace_plane(&dst, src.height, vpad, stream)
-            : run_kfm_pad_plane(&dst, &src, vpad, stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at %s (plane %d): %s.\n"), sourceInPaddedFrame ? _T("kernel_kfm_padv_inplace") : _T("kernel_kfm_pad"), iplane, get_err_mes(sts));
-            return sts;
-        }
-    }
-    sts = kfmRecordEvent(stream, event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    copyFramePropWithoutRes(pPaddedFrame, pSourceFrame);
-    kfmEraseRtgmcSearchLumaFrameData(pPaddedFrame);
-    pPaddedFrame->picstruct = RGY_PICSTRUCT_FRAME;
-    return RGY_ERR_NONE;
-}
-
 RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
     if (!frame || !frame->ptr[0]) {
         return RGY_ERR_NONE;
@@ -1579,6 +1662,10 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
     if (prm && prm->kfm.mode == VppKfmMode::P24 && frame->timestamp >= 0) {
         if (m_p24InputOriginPts < 0) {
             m_p24InputOriginPts = frame->timestamp;
+            // P24のCFR時計も入力の原点にそろえ、seek後の絶対PTSを失わないようにする。
+            // 通常の0原点では従来と同じ値になり、slot番号と解析用indexは相対値のまま保つ。
+            m_nextSwitchPts = m_p24InputOriginPts;
+            m_nextTelecine24Pts = m_p24InputOriginPts;
         }
         m_p24InputEndPts = std::max(m_p24InputEndPts, frame->timestamp + rffInputDuration(frame->flags));
     }
@@ -1592,7 +1679,7 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = copyFrameAsync(&entry.frame->frame, frame, stream);
+    sts = run_kfm_copy_frame(&entry.frame->frame, frame, stream, &entry.paddedFrame->frame);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to cache KFM source frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -1611,15 +1698,9 @@ RGY_ERR NVEncFilterKfm::cacheSourceFrame(const RGYFrameInfo *frame, cudaStream_t
         return sts;
     }
 
-    auto padWaitEvents = wait_events;
-    if (cachedEntry.event() != nullptr) {
-        padWaitEvents.push_back(cachedEntry.event);
-    }
-    sts = padSourceFrame(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame, stream, padWaitEvents, &cachedEntry.paddedEvent, true);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to pad KFM source frame: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
+    cachedEntry.paddedEvent = cachedEntry.event;
+    copyFramePropWithoutRes(&cachedEntry.paddedFrame->frame, &cachedEntry.frame->frame);
+    cachedEntry.paddedFrame->frame.picstruct = RGY_PICSTRUCT_FRAME;
     writeFrameInfoDump("source-pad", &cachedEntry.paddedFrame->frame);
 
     sts = trimSourceCache(stream);
@@ -1661,13 +1742,19 @@ RGY_ERR NVEncFilterKfm::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
     m_before60Lane.init(this, nullptr, "before60", _T("before60"), false);
     m_after60Lane.init(this, nullptr, "after60", _T("after60"), false);
 
+    // 定数noiseで前後レーンが不要な場合、中間データの長期保持とプール拡張も不要になる。
+    // ステージダンプや融合の有無によらず成り立つが、実際のUCF判定で確認できた場合だけ省略する。
+    const bool needUcfRtgmc = prm->kfm.ucf && !(kfmUcfNoGaussForTest() && kfmUcfConstantNoiseNeedsNoRtgmc());
+    if (prm->kfm.ucf && !needUcfRtgmc) {
+        AddMessage(RGY_LOG_DEBUG, _T("KFM UCF: noise is constant without Gauss; skip before60/after60 RTGMC lanes and intermediate capture.\n"));
+    }
     auto sts = RGY_ERR_NONE;
     if (prm->kfm.mode == VppKfmMode::P60) {
         sts = initRtgmc(prm, m_rtgmc, true);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        if (prm->kfm.ucf) {
+        if (needUcfRtgmc) {
             m_rtgmc->enableIntermediateCapture(true);
             sts = initRtgmc(prm, m_before60Rtgmc, false, 1, true);
             if (sts != RGY_ERR_NONE) {
@@ -1723,7 +1810,7 @@ RGY_ERR NVEncFilterKfm::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
             return sts;
         }
     }
-    if (prm->kfm.mode != VppKfmMode::P60 && prm->kfm.ucf) {
+    if (prm->kfm.mode != VppKfmMode::P60 && needUcfRtgmc) {
         NVEncFilterRtgmc::RtgmcSharedAnalysisData sharedData;
         bool useSharedAnalysisMode = false;
         if (m_deint60Rtgmc) {
@@ -1845,7 +1932,11 @@ int NVEncFilterKfm::sourceCacheTrimFloor() const {
             lazyLookbehind = m_deint60Rtgmc->requiredPrimingSourceFrames();
             if (prm->kfm.ucf && (m_before60Rtgmc || m_after60Rtgmc)) {
                 lazyLookbehind += std::max(m_before60Lane.requiredPrimingSourceFrames(), m_after60Lane.requiredPrimingSourceFrames())
-                    + KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY + 4 + KFM_UCF_LAZY_SOURCE_CACHE_MARGIN;
+                    + KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY + 4;
+                if (branchNrEnabled(*prm)) {
+                    // 枝NRは24p・30pの隣接出力も前後にたどる。
+                    lazyLookbehind += KFM_UCF_LAZY_SOURCE_CACHE_MARGIN;
+                }
             }
         }
         trimFloor = std::max(0, (m_nextSwitchN60 >> 1) - KFM_VFR_SOURCE_TRIM_LOOKBEHIND - lazyLookbehind);
@@ -1977,14 +2068,39 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseAnalysisFromSource(const RGYFrameInfo *frame,
     for (int parity = 0; parity < 2; parity++) {
         const int fieldIndex = sourceIndex * 2 + parity;
         const bool useFusedUcfPreprocess = kfmUseFusedUcfPreprocess() && !stageDumpRequested(fieldIndex);
+        if (useFusedUcfPreprocess && kfmUcfNoGaussForTest()) {
+            // Gaussなしではsrc=noiseなので、noise limitの出力は(s-s+2N)>>1=Nで一定になる。
+            // フィールド画像の生成を省き、解析順序とソースの対応だけをキャッシュに残す。
+            const int width = frame->width - 8;
+            const int height = (frame->height >> 1) - 8;
+            if (width <= 0 || height <= 0 || (width & 1) || (height & 1)) {
+                AddMessage(RGY_LOG_ERROR, _T("invalid KFM UCF field/crop size from %dx%d.\n"), frame->width, frame->height);
+                return RGY_ERR_INVALID_PARAM;
+            }
+            KfmCachedUcfNoise entry;
+            entry.fieldIndex = fieldIndex;
+            entry.inputFrameId = frame->inputFrameId;
+            entry.timestamp = frame->timestamp;
+            entry.constantNoise = true;
+            m_ucfNoiseCache.push_back(std::move(entry));
+            while (m_ucfNoiseCache.size() > sourceCacheLimit()) {
+                m_ucfNoiseCache.pop_front();
+            }
+            sts = analyzeUcfNoiseDebug(stream);
+            if (sts != RGY_ERR_NONE) {
+                return sts;
+            }
+            continue;
+        }
         RGYFrameInfo *gaussFrame = nullptr;
         RGYCudaEvent gaussEvent;
         RGYFrameInfo *fieldFrame = nullptr;
         if (useFusedUcfPreprocess && !kfmUcfNoGaussForTest()) {
-            sts = prepareUcfNoiseGaussFrameFromSource(&gaussFrame, sourceIndex, parity, frame, stream, wait_events, &gaussEvent);
+            sts = runUcfNoisePreprocessFromSource(sourceIndex, parity, frame, stream, wait_events);
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
+            continue;
         } else {
             RGYCudaEvent fieldEvent;
             sts = prepareUcfNoiseFieldCropFrame(&fieldFrame, sourceIndex, parity, frame, stream, wait_events, &fieldEvent);
@@ -1992,7 +2108,7 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseAnalysisFromSource(const RGYFrameInfo *frame,
                 return sts;
             }
             std::vector<RGYCudaEvent> gaussWaitEvents;
-            if (fieldEvent() != nullptr) {
+            if (fieldEvent.valid()) {
                 gaussWaitEvents.push_back(fieldEvent);
             }
             if (kfmUcfNoGaussForTest()) {
@@ -2011,12 +2127,10 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseAnalysisFromSource(const RGYFrameInfo *frame,
             }
         }
         std::vector<RGYCudaEvent> deintWaitEvents;
-        if (gaussEvent() != nullptr) {
+        if (gaussEvent.valid()) {
             deintWaitEvents.push_back(gaussEvent);
         }
-        sts = (useFusedUcfPreprocess && fieldFrame == nullptr)
-            ? runUcfNoiseLimitStageFromSource(*prm, frame, gaussFrame, fieldIndex, parity, stream, deintWaitEvents)
-            : runUcfNoiseLimitStage(*prm, fieldFrame, gaussFrame, fieldIndex, stream, deintWaitEvents);
+        sts = runUcfNoiseLimitStage(*prm, fieldFrame, gaussFrame, fieldIndex, stream, deintWaitEvents);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -2041,8 +2155,10 @@ RGY_ERR NVEncFilterKfm::ensureUcfRtgmcRange(KfmUcfLaneType laneType, int n60begi
     }
     const int sourceBegin = std::max(0, n60begin) >> 1;
     const int primeStart = std::max(0, sourceBegin - lane->requiredPrimingSourceFrames());
-    const int sourceEndDelay = (laneType == KFM_UCF_LANE_AFTER) ? KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY : 0;
-    const int sourceEnd = std::max(primeStart, divCeil(std::max(0, n60end), 2) + sourceEndDelay);
+    // 以前はafter60だけ、中間データを解析段の遅延分(2 source)先まで用意し、レーンの出力もsourceEnd*2まで進めていた。
+    // ensureRangeは要求したn60が出るまで投入を続け、下のfindで確認するので、この先回りは不要で、
+    // 置換のたびに捨てるだけのafter60とdeint60の処理が増えていた (出力は同一)。
+    const int sourceEnd = std::max(primeStart, divCeil(std::max(0, n60end), 2));
     if (!m_analyzerFinalized && m_cachedSourceFrames < sourceEnd) {
         return RGY_ERR_MORE_DATA;
     }
@@ -2070,8 +2186,7 @@ RGY_ERR NVEncFilterKfm::ensureUcfRtgmcRange(KfmUcfLaneType laneType, int n60begi
             return RGY_ERR_MORE_DATA;
         }
     }
-    const int sideN60End = (laneType == KFM_UCF_LANE_AFTER) ? std::max(n60end, sourceEnd * 2) : n60end;
-    auto sts = lane->ensureRange(n60begin, sideN60End, stream);
+    auto sts = lane->ensureRange(n60begin, n60end, stream);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -2226,11 +2341,14 @@ void NVEncFilterKfm::purgeDeint60Intermediates(int sourceBegin, int sourceEnd) {
     }
 }
 
-void NVEncFilterKfm::trimDeint60Intermediates() {
+void NVEncFilterKfm::trimDeint60Intermediates(int outputFloor) {
+    if (m_deint60IntermediateQueue.empty()) return;
     const int keepSourceFrames = std::max<int>(32, (int)sourceCacheLimit());
-    while (!m_deint60IntermediateQueue.empty() && m_deint60IntermediateQueue.front().sourceIndex + keepSourceFrames < m_cachedSourceFrames) {
-        m_deint60IntermediateQueue.pop_front();
-    }
+    const int trimFloor = std::max(outputFloor, m_cachedSourceFrames - keepSourceFrames);
+    // 巻き戻しで後から追加された古い中間画像も回収する。
+    m_deint60IntermediateQueue.erase(std::remove_if(m_deint60IntermediateQueue.begin(), m_deint60IntermediateQueue.end(),
+        [trimFloor](const KfmMainIntermediateGroup& group) { return group.sourceIndex < trimFloor; }),
+        m_deint60IntermediateQueue.end());
 }
 
 RGY_ERR NVEncFilterKfm::runUcfRtgmcBranch(KfmRtgmcLane& lane, const RGYFrameInfo *frame,
@@ -2257,7 +2375,7 @@ RGY_ERR NVEncFilterKfm::copyUcfFrame(const NVEncFilterParamKfm& prm, RGYFrameInf
         auto src = getPlane(pInputFrame, (RGY_PLANE)iplane);
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2272,7 +2390,7 @@ RGY_ERR NVEncFilterKfm::copyUcfFrame(const NVEncFilterParamKfm& prm, RGYFrameInf
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pInputFrame);
@@ -2405,7 +2523,7 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseFieldCropFrame(RGYFrameInfo **ppFieldFram
         const int srcYStep = 2;
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2431,11 +2549,11 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseFieldCropFrame(RGYFrameInfo **ppFieldFram
     kfmEraseRtgmcSearchLumaFrameData(pFieldFrame);
     writeFrameInfoDump("ucf-field", pFieldFrame);
     auto sts = dumpStageFrame("ucf-field", pFieldFrame, sourceIndex * 2 + fieldParity, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     *ppFieldFrame = pFieldFrame;
@@ -2517,7 +2635,7 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrame(RGYFrameInfo **ppGaussFrame, i
         }
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2563,23 +2681,22 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrame(RGYFrameInfo **ppGaussFrame, i
     kfmEraseRtgmcSearchLumaFrameData(pGaussFrame);
     writeFrameInfoDump("ucf-noise-gauss", pGaussFrame);
     sts = dumpStageFrame("ucf-noise-gauss", pGaussFrame, m_timecodeFrameIndex * 2 + frameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     *ppGaussFrame = pGaussFrame;
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrameFromSource(RGYFrameInfo **ppGaussFrame, int sourceIndex, int parity, const RGYFrameInfo *pInputFrame,
-    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
-    if (!ppGaussFrame || !pInputFrame || !pInputFrame->ptr[0]) {
+RGY_ERR NVEncFilterKfm::runUcfNoisePreprocessFromSource(int sourceIndex, int parity, const RGYFrameInfo *pInputFrame,
+    cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
+    if (!pInputFrame || !pInputFrame->ptr[0]) {
         return RGY_ERR_INVALID_CALL;
     }
-    *ppGaussFrame = nullptr;
     const int cropX = 4;
     const int cropY = 4;
     RGYFrameInfo fieldInfo = *pInputFrame;
@@ -2602,43 +2719,29 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrameFromSource(RGYFrameInfo **ppGau
         gaussInfo.ptr[i] = nullptr;
         gaussInfo.pitch[i] = 0;
     }
-    auto allocFrame = [&](std::unique_ptr<CUFrameBuf>& frame, const TCHAR *label) -> RGY_ERR {
-        if (!frame
-            || frame->frame.width != gaussInfo.width
-            || frame->frame.height != gaussInfo.height
-            || frame->frame.csp != gaussInfo.csp) {
-            frame = std::make_unique<CUFrameBuf>(gaussInfo);
-            frame->releasePtr();
-            const auto allocSts = frame->alloc();
-            if (allocSts != RGY_ERR_NONE) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to allocate KFM UCF %s frame: %s.\n"), label, get_err_mes(allocSts));
-                return allocSts;
-            }
-        }
-        return RGY_ERR_NONE;
-    };
-    auto sts = allocFrame(m_ucfNoiseGaussTmpFrames[frameIndex], _T("gauss temporary"));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
+    // 融合前処理はnoise limitまで完了するので、キャッシュへ直接書いて中間画像のコピーを省く。
+    KfmCachedUcfNoise entry;
+    entry.fieldIndex = sourceIndex * 2 + frameIndex;
+    entry.inputFrameId = pInputFrame->inputFrameId;
+    entry.timestamp = pInputFrame->timestamp;
+    entry.frame = acquireKfmFrame(gaussInfo, _T("UCF fused noise limit"));
+    if (!entry.frame) {
+        return RGY_ERR_MEMORY_ALLOC;
     }
-    sts = allocFrame(m_ucfNoiseGaussFrames[frameIndex], _T("gauss output"));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    auto *pTmpFrame = &m_ucfNoiseGaussTmpFrames[frameIndex]->frame;
-    auto *pGaussFrame = &m_ucfNoiseGaussFrames[frameIndex]->frame;
+    auto sts = RGY_ERR_NONE;
+    auto *pGaussFrame = &entry.frame->frame;
     const int planes = RGY_CSP_PLANES[pInputFrame->csp];
     const bool interleavedUV = kfmCspHasInterleavedUV(pInputFrame->csp);
     const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[pInputFrame->csp];
     const int fieldParity = parity & 1;
-    RGYCudaEvent prevEvent;
+    // 全プレーンを同じストリームへ投入し、入力待機と完了通知はフィールドごとに1回にする。
+    sts = kfmWaitEvents(stream, wait_events);
+    if (sts != RGY_ERR_NONE) return sts;
     for (int iplane = 0; iplane < planes; iplane++) {
         const auto planeType = (RGY_PLANE)iplane;
         auto src = getPlane(pInputFrame, planeType);
-        auto tmp = getPlane(pTmpFrame, planeType);
         auto dst = getPlane(pGaussFrame, planeType);
-        if (!src.ptr[0] || !tmp.ptr[0] || !dst.ptr[0]) {
+        if (!src.ptr[0] || !dst.ptr[0]) {
             continue;
         }
         const bool chromaPlane = planeType != RGY_PLANE_Y && chromaFmt != RGY_CHROMAFMT_MONOCHROME;
@@ -2671,118 +2774,39 @@ RGY_ERR NVEncFilterKfm::prepareUcfNoiseGaussFrameFromSource(RGYFrameInfo **ppGau
                 return sts;
             }
         }
-        const auto waitHere = (iplane == 0)
-            ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
-        sts = kfmWaitEvents(stream, waitHere);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
         if (progV.filterSize != 9 || progH.filterSize != 9) return RGY_ERR_UNSUPPORTED;
+        RGYFrameInfo dstPair, srcPair;
+        bool pairChroma = false;
+        if (iplane == 1 && planes == 3 && !interleavedUV
+            && (chromaFmt == RGY_CHROMAFMT_YUV420 || chromaFmt == RGY_CHROMAFMT_YUV422 || chromaFmt == RGY_CHROMAFMT_YUV444)) {
+            dstPair = getPlane(pGaussFrame, RGY_PLANE_V);
+            srcPair = getPlane(pInputFrame, RGY_PLANE_V);
+            pairChroma = dstPair.ptr[0] && srcPair.ptr[0]
+                && dstPair.width == dst.width && dstPair.height == dst.height
+                && srcPair.width == src.width && srcPair.height == src.height;
+        }
         sts = run_kfm_ucf_preprocess(&dst, &src, srcXOffset, srcYOffset, srcYStep, interleavedUVPlane ? 2 : 1,
             (const int *)progV.offset->ptr, (const float *)progV.coeff->ptr, (const int *)progH.offset->ptr, (const float *)progH.coeff->ptr,
-            KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE, stream);
+            KFM_UCF_NOISE_LIMIT_NMIN, KFM_UCF_NOISE_LIMIT_RANGE, stream, pairChroma ? &dstPair : nullptr, pairChroma ? &srcPair : nullptr);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_ucf_field_crop_gaussresize_v (plane %d): %s.\n"), iplane, get_err_mes(sts));
             return sts;
         }
-        sts = kfmRecordEvent(stream, &prevEvent);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
+        if (pairChroma) iplane++;
     }
+    sts = kfmRecordEvent(stream, &entry.event);
+    if (sts != RGY_ERR_NONE) return sts;
 
     copyFramePropWithoutRes(pGaussFrame, &fieldInfo);
     pGaussFrame->dataList = pInputFrame->dataList;
     kfmEraseRtgmcSearchLumaFrameData(pGaussFrame);
     writeFrameInfoDump("ucf-noise-gauss", pGaussFrame);
     sts = dumpStageFrame("ucf-noise-gauss", pGaussFrame, sourceIndex * 2 + frameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        { entry.event });
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (event && prevEvent() != nullptr) {
-        *event = prevEvent;
-    }
-    *ppGaussFrame = pGaussFrame;
-    return RGY_ERR_NONE;
-}
-
-RGY_ERR NVEncFilterKfm::runUcfNoiseLimitStageFromSource(const NVEncFilterParamKfm& prm, const RGYFrameInfo *pSrcFrame, const RGYFrameInfo *pNoiseFrame,
-    int fieldIndex, int parity, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
-    UNREFERENCED_PARAMETER(prm);
-    if (!pSrcFrame || !pNoiseFrame || !pSrcFrame->ptr[0] || !pNoiseFrame->ptr[0]) {
-        return RGY_ERR_NONE;
-    }
-    const int cropX = 4;
-    const int cropY = 4;
-    if (pSrcFrame->width - cropX * 2 != pNoiseFrame->width || (pSrcFrame->height >> 1) - cropY * 2 != pNoiseFrame->height
-        || pSrcFrame->csp != pNoiseFrame->csp) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid KFM UCF fused noise limit input pair (src %dx%d %s, noise %dx%d %s).\n"),
-            pSrcFrame->width, pSrcFrame->height, RGY_CSP_NAMES[pSrcFrame->csp],
-            pNoiseFrame->width, pNoiseFrame->height, RGY_CSP_NAMES[pNoiseFrame->csp]);
-        return RGY_ERR_INVALID_PARAM;
-    }
-    KfmCachedUcfNoise entry;
-    entry.fieldIndex = fieldIndex;
-    entry.inputFrameId = pSrcFrame->inputFrameId;
-    entry.timestamp = pSrcFrame->timestamp;
-    entry.frame = acquireKfmFrame(*pNoiseFrame, _T("UCF fused noise limit"));
-    if (!entry.frame) {
-        return RGY_ERR_MEMORY_ALLOC;
-    }
-
-    auto *pOutputFrame = &entry.frame->frame;
-    const auto planes = RGY_CSP_PLANES[pOutputFrame->csp];
-    const bool interleavedUV = kfmCspHasInterleavedUV(pSrcFrame->csp);
-    const auto chromaFmt = RGY_CSP_CHROMA_FORMAT[pSrcFrame->csp];
-    const int fieldParity = parity & 1;
-    RGYCudaEvent prevEvent;
-    for (int iplane = 0; iplane < planes; iplane++) {
-        const auto planeType = (RGY_PLANE)iplane;
-        auto dst = getPlane(pOutputFrame, planeType);
-        auto src = getPlane(pSrcFrame, planeType);
-        auto noise = getPlane(pNoiseFrame, planeType);
-        if (!dst.ptr[0] || !src.ptr[0] || !noise.ptr[0]) {
-            continue;
-        }
-        const bool chromaPlane = planeType != RGY_PLANE_Y && chromaFmt != RGY_CHROMAFMT_MONOCHROME;
-        const int xShift = (chromaPlane && !interleavedUV
-            && (chromaFmt == RGY_CHROMAFMT_YUV420 || chromaFmt == RGY_CHROMAFMT_YUV422)) ? 1 : 0;
-        const int yShift = (chromaPlane && chromaFmt == RGY_CHROMAFMT_YUV420) ? 1 : 0;
-        const int srcXOffset = cropX >> xShift;
-        const int srcYOffset = ((cropY >> yShift) << 1) + fieldParity;
-        const int srcYStep = 2;
-        const auto waitHere = (iplane == 0)
-            ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
-        auto sts = kfmWaitEvents(stream, waitHere);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-        sts = run_kfm_ucf_copy_plane(&dst, &noise, stream);
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_ucf_source_crop_noise_limit (plane %d): %s.\n"), iplane, get_err_mes(sts));
-            return sts;
-        }
-        sts = kfmRecordEvent(stream, &prevEvent);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-    }
-
-    copyFramePropWithoutRes(pOutputFrame, pNoiseFrame);
-    pOutputFrame->dataList = pSrcFrame->dataList;
-    kfmEraseRtgmcSearchLumaFrameData(pOutputFrame);
-    writeFrameInfoDump("ucf-noise-clip", pOutputFrame);
-    auto sts = dumpStageFrame("ucf-noise-clip", pOutputFrame, fieldIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    if (prevEvent() != nullptr) {
-        entry.event = prevEvent;
-    }
+    writeFrameInfoDump("ucf-noise-clip", pGaussFrame);
     m_ucfNoiseCache.push_back(std::move(entry));
     while (m_ucfNoiseCache.size() > sourceCacheLimit()) {
         m_ucfNoiseCache.pop_front();
@@ -2820,7 +2844,7 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseLimitStage(const NVEncFilterParamKfm& prm, co
         auto noise = getPlane(pNoiseFrame, (RGY_PLANE)iplane);
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -2841,11 +2865,11 @@ RGY_ERR NVEncFilterKfm::runUcfNoiseLimitStage(const NVEncFilterParamKfm& prm, co
     kfmEraseRtgmcSearchLumaFrameData(pOutputFrame);
     writeFrameInfoDump("ucf-noise-clip", pOutputFrame);
     auto sts = dumpStageFrame("ucf-noise-clip", pOutputFrame, fieldIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (prevEvent() != nullptr) {
+    if (prevEvent.valid()) {
         entry.event = prevEvent;
     }
     m_ucfNoiseCache.push_back(std::move(entry));
@@ -2886,7 +2910,7 @@ const RGYFrameInfo *NVEncFilterKfm::findSourceFrame(const RGYFrameInfo *frame, s
     if (!source) {
         return nullptr;
     }
-    if (wait_events && source->event() != nullptr) {
+    if (wait_events && source->event.valid()) {
         wait_events->push_back(source->event);
     }
     return &source->frame->frame;
@@ -3097,7 +3121,7 @@ RGY_ERR NVEncFilterKfm::prepareRffDirect24(KfmRffDirectOutput& direct, RGYFrameI
     }
 
     auto copyWaitEvents = waitEvents;
-    if (source->event() != nullptr) {
+    if (source->event.valid()) {
         copyWaitEvents.push_back(source->event);
     }
     auto sts = kfmCopyFrame(output, &source->frame->frame, nullptr, stream, copyWaitEvents, event);
@@ -3867,7 +3891,13 @@ int NVEncFilterKfm::telecine24FrameCount(bool drain) const {
     return readyFrames;
 }
 
+void NVEncFilterKfm::invalidateStaticFlagCache() {
+    m_staticFlagCacheValid = false;
+    m_staticFlagCacheEvent = RGYCudaEvent();
+}
+
 RGY_ERR NVEncFilterKfm::clearStaticFlag(cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
+    invalidateStaticFlagCache();
     if (!m_staticFlag) {
         return RGY_ERR_INVALID_CALL;
     }
@@ -3877,7 +3907,7 @@ RGY_ERR NVEncFilterKfm::clearStaticFlag(cudaStream_t stream, const std::vector<R
         auto plane = getPlane(&m_staticFlag->frame, (RGY_PLANE)iplane);
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -3892,7 +3922,7 @@ RGY_ERR NVEncFilterKfm::clearStaticFlag(cudaStream_t stream, const std::vector<R
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     return RGY_ERR_NONE;
@@ -3931,17 +3961,26 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
         }
     }
 
+    std::array<int, 3> cacheKey = { sourceIndex, 0, 0 };
     std::vector<RGYCudaEvent> sourceWaitEvents = wait_events;
     for (int offset = -3; offset <= 3; offset++) {
         const auto *src = findSourceByIndex(sourceIndex + offset);
         if (!src || !src->frame || !src->frame->frame.ptr[0]) {
             return clearStaticFlag(stream, wait_events, event);
         }
-        if (src->event() != nullptr) {
+        if (offset == -3) cacheKey[1] = src->sourceIndex;
+        if (offset == 3) cacheKey[2] = src->sourceIndex;
+        if (src->event.valid()) {
             sourceWaitEvents.push_back(src->event);
         }
     }
-    if (cur->paddedEvent() != nullptr) {
+    if (m_staticFlagCacheValid && m_staticFlagCacheKey == cacheKey) {
+        if (event) *event = m_staticFlagCacheEvent;
+        return RGY_ERR_NONE;
+    }
+    // 途中で失敗した場合は上書き中の結果を再利用しない。
+    invalidateStaticFlagCache();
+    if (cur->paddedEvent.valid()) {
         sourceWaitEvents.push_back(cur->paddedEvent);
     }
 
@@ -3963,7 +4002,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
             }
             const auto waitHere = (iplane == 0)
                 ? waits
-                : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+                : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
             auto sts = kfmWaitEvents(stream, waitHere);
             if (sts != RGY_ERR_NONE) {
                 return sts;
@@ -3978,7 +4017,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
                 return sts;
             }
         }
-        if (outEvent && prevEvent() != nullptr) {
+        if (outEvent && prevEvent.valid()) {
             *outEvent = prevEvent;
         }
         return RGY_ERR_NONE;
@@ -4012,7 +4051,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
             }
             const auto waitHere = (iplane == 0)
                 ? waits
-                : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+                : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
             auto sts = kfmWaitEvents(stream, waitHere);
             if (sts != RGY_ERR_NONE) {
                 return sts;
@@ -4027,7 +4066,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
                 return sts;
             }
         }
-        if (outEvent && prevEvent() != nullptr) {
+        if (outEvent && prevEvent.valid()) {
             *outEvent = prevEvent;
         }
         return RGY_ERR_NONE;
@@ -4077,13 +4116,13 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    auto phaseWait = (combEvent() != nullptr) ? std::vector<RGYCudaEvent>{ combEvent } : std::vector<RGYCudaEvent>();
+    auto phaseWait = (combEvent.valid()) ? std::vector<RGYCudaEvent>{ combEvent } : std::vector<RGYCudaEvent>();
     RGYCudaEvent mergeUvEvent;
     sts = runMergeUV(&m_staticWorkFrames[0]->frame, phaseWait, &mergeUvEvent);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    phaseWait = (mergeUvEvent() != nullptr) ? std::vector<RGYCudaEvent>{ mergeUvEvent } : phaseWait;
+    phaseWait = (mergeUvEvent.valid()) ? std::vector<RGYCudaEvent>{ mergeUvEvent } : phaseWait;
     RGYCudaEvent flagcEvent;
     sts = runExtend(&m_staticFlag->frame, &m_staticWorkFrames[0]->frame, phaseWait, &flagcEvent);
     if (sts != RGY_ERR_NONE) {
@@ -4096,13 +4135,13 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
         return sts;
     }
 
-    phaseWait = (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>();
+    phaseWait = (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>();
     RGYCudaEvent temporalMergeUvEvent;
     sts = runMergeUV(&m_staticWorkFrames[4]->frame, phaseWait, &temporalMergeUvEvent);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    phaseWait = (temporalMergeUvEvent() != nullptr) ? std::vector<RGYCudaEvent>{ temporalMergeUvEvent } : phaseWait;
+    phaseWait = (temporalMergeUvEvent.valid()) ? std::vector<RGYCudaEvent>{ temporalMergeUvEvent } : phaseWait;
     RGYCudaEvent flagdEvent;
     sts = runExtend(&m_staticWorkFrames[0]->frame, &m_staticWorkFrames[4]->frame, phaseWait, &flagdEvent);
     if (sts != RGY_ERR_NONE) {
@@ -4112,10 +4151,10 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     auto flagcY = getPlane(&m_staticFlag->frame, RGY_PLANE_Y);
     auto flagdY = getPlane(&m_staticWorkFrames[0]->frame, RGY_PLANE_Y);
     std::vector<RGYCudaEvent> andWaitEvents;
-    if (flagcEvent() != nullptr) {
+    if (flagcEvent.valid()) {
         andWaitEvents.push_back(flagcEvent);
     }
-    if (flagdEvent() != nullptr) {
+    if (flagdEvent.valid()) {
         andWaitEvents.push_back(flagdEvent);
     }
     sts = kfmWaitEvents(stream, andWaitEvents);
@@ -4136,7 +4175,7 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
     if (planes >= 3) {
         auto flagU = getPlane(&m_staticFlag->frame, RGY_PLANE_U);
         auto flagV = getPlane(&m_staticFlag->frame, RGY_PLANE_V);
-        auto applyWait = (andEvent() != nullptr) ? std::vector<RGYCudaEvent>{ andEvent } : std::vector<RGYCudaEvent>();
+        auto applyWait = (andEvent.valid()) ? std::vector<RGYCudaEvent>{ andEvent } : std::vector<RGYCudaEvent>();
         sts = kfmWaitEvents(stream, applyWait);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4146,9 +4185,19 @@ RGY_ERR NVEncFilterKfm::analyzeStaticFlag(int sourceIndex, cudaStream_t stream, 
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_apply_uv_coefs_420: %s.\n"), get_err_mes(sts));
             return sts;
         }
-        return kfmRecordEvent(stream, event);
+        RGYCudaEvent applyEvent;
+        sts = kfmRecordEvent(stream, &applyEvent);
+        if (sts != RGY_ERR_NONE) return sts;
+        m_staticFlagCacheKey = cacheKey;
+        m_staticFlagCacheEvent = applyEvent;
+        m_staticFlagCacheValid = true;
+        if (event) *event = applyEvent;
+        return RGY_ERR_NONE;
     }
-    if (event && andEvent() != nullptr) {
+    m_staticFlagCacheKey = cacheKey;
+    m_staticFlagCacheEvent = andEvent;
+    m_staticFlagCacheValid = true;
+    if (event && andEvent.valid()) {
         *event = andEvent;
     }
     return RGY_ERR_NONE;
@@ -4174,7 +4223,7 @@ RGY_ERR NVEncFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameIn
         }
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4189,7 +4238,7 @@ RGY_ERR NVEncFilterKfm::mergeStatic(RGYFrameInfo *pOutputFrame, const RGYFrameIn
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pDeint60Frame);
@@ -4234,7 +4283,7 @@ RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24
 
     std::vector<RGYCudaEvent> sourceWaitEvents = wait_events;
     for (const auto *s : src) {
-        if (s->paddedEvent() != nullptr) {
+        if (s->paddedEvent.valid()) {
             sourceWaitEvents.push_back(s->paddedEvent);
         }
     }
@@ -4256,7 +4305,7 @@ RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24
         }
         const auto waitHere = (iplane == 0)
             ? sourceWaitEvents
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4272,7 +4321,7 @@ RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, &src[0]->frame->frame);
@@ -4300,7 +4349,7 @@ RGY_ERR NVEncFilterKfm::renderTelecine24(RGYFrameInfo *pOutputFrame, int frame24
     attachSwitchFrameData(pOutputFrame, timing, &result);
     writeFrameInfoDump("deint24", pOutputFrame, &result);
     const auto dumpSts = dumpStageFrame("deint24", pOutputFrame, frame24Index, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -4333,7 +4382,7 @@ RGY_ERR NVEncFilterKfm::renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int f
 
     std::vector<RGYCudaEvent> sourceWaitEvents = wait_events;
     for (const auto *s : src) {
-        if (s->paddedEvent() != nullptr) {
+        if (s->paddedEvent.valid()) {
             sourceWaitEvents.push_back(s->paddedEvent);
         }
     }
@@ -4355,7 +4404,7 @@ RGY_ERR NVEncFilterKfm::renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int f
         }
         const auto waitHere = (iplane == 0)
             ? sourceWaitEvents
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4371,7 +4420,7 @@ RGY_ERR NVEncFilterKfm::renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int f
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, &src[0]->frame->frame);
@@ -4392,7 +4441,7 @@ RGY_ERR NVEncFilterKfm::renderDoubleWeaveFrame(RGYFrameInfo *pOutputFrame, int f
     attachSwitchFrameData(pOutputFrame, timing, nullptr);
     writeFrameInfoDump("ucf24-dweave", pOutputFrame);
     const auto dumpSts = dumpStageFrame("ucf24-dweave", pOutputFrame, firstField, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -4454,10 +4503,10 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
         }
 
         std::vector<RGYCudaEvent> clearWaitEvents = baseWaitEvents;
-        if (src0->event() != nullptr) {
+        if (src0->event.valid()) {
             clearWaitEvents.push_back(src0->event);
         }
-        if (src1->event() != nullptr) {
+        if (src1->event.valid()) {
             clearWaitEvents.push_back(src1->event);
         }
 
@@ -4543,7 +4592,7 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
 
         std::vector<RGYCudaEvent> cleanWaitEvents = baseWaitEvents;
         for (const auto *src : { prevSrc0, prevSrc1, curSrc0, curSrc1 }) {
-            if (src && src->event() != nullptr) {
+            if (src && src->event.valid()) {
                 cleanWaitEvents.push_back(src->event);
             }
         }
@@ -4569,7 +4618,33 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
 
     const bool useFusedCleanSuper = kfmUseFusedCleanSuper();
 
-    for (int iplane = 0; iplane < targetPlanes; iplane++) {
+    // 1～2フィールドの全入力が保存済みなら、3プレーンの合成を1回で済ませる。
+    const auto cached = [&](int field) -> const KfmSourceSlot * {
+        const int index = kfmFloorDiv2(field);
+        const auto *cur = sourceAt(index);
+        if (!cur || !cur->slot || !cur->slot->cleanReady() || cur->sourceIndex != index
+            || cur->frame->frame.width != pOutputFrame->width * 2 || cur->frame->frame.height != pOutputFrame->height * 4) return nullptr;
+        const auto *prev = sourceAt(index - 1);
+        const auto *next = sourceAt(index + 1);
+        return (prev && prev->sourceIndex == index - 1 && next && next->sourceIndex == index + 1) ? cur->slot.get() : nullptr;
+    };
+    const auto *first = useFusedCleanSuper && pOutputFrame->csp == RGY_CSP_YV12 && lastSuperField - firstSuperField <= 1
+        ? cached(firstSuperField) : nullptr;
+    const auto *last = first && firstSuperField != lastSuperField ? cached(lastSuperField) : first;
+    if (first && last) {
+        auto waits = wait_events;
+        waits.push_back(first->cleanReady);
+        if (first != last) waits.push_back(last->cleanReady);
+        auto sts = kfmWaitEvents(stream, waits);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = run_kfm_clean_super_cached(pOutputFrame, first->clean,
+            firstSuperField == lastSuperField ? nullptr : last->clean, firstSuperField & 1, stream);
+        if (sts != RGY_ERR_NONE) return sts;
+        sts = kfmRecordEvent(stream, &prevEvent);
+        if (sts != RGY_ERR_NONE) return sts;
+    }
+    const int remainingPlanes = first && last ? 0 : targetPlanes;
+    for (int iplane = 0; iplane < remainingPlanes; iplane++) {
         const bool interleavedChroma = interleavedUV && iplane > 0;
         const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
         auto dst = getPlane(pOutputFrame, plane);
@@ -4597,7 +4672,7 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
             const int curSourceIndex = kfmFloorDiv2(field);
             const int prevSourceIndex = kfmFloorDiv2(field - 1);
             std::vector<RGYCudaEvent> fieldWaitEvents = wait_events;
-            if (prevEvent() != nullptr) {
+            if (prevEvent.valid()) {
                 fieldWaitEvents.push_back(prevEvent);
             }
 
@@ -4644,7 +4719,7 @@ RGY_ERR NVEncFilterKfm::renderCleanSuperFields(RGYFrameInfo *pOutputFrame, int f
         }
     }
 
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     const auto *propSource = sourceAt(propSourceIndex);
@@ -4683,14 +4758,14 @@ RGY_ERR NVEncFilterKfm::renderTelecineSuper24(RGYFrameInfo *pOutputFrame, int fr
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (event && superEvent() != nullptr) {
+    if (event && superEvent.valid()) {
         *event = superEvent;
     }
     pOutputFrame->picstruct = RGY_PICSTRUCT_FRAME;
     pOutputFrame->flags = RGY_FRAME_FLAG_NONE;
     writeFrameInfoDump("telecine-super", pOutputFrame, &result);
     const auto dumpSts = dumpStageFrame("telecine-super", pOutputFrame, frame24Index, stream,
-        (superEvent() != nullptr) ? std::vector<RGYCudaEvent>{ superEvent } : std::vector<RGYCudaEvent>());
+        (superEvent.valid()) ? std::vector<RGYCudaEvent>{ superEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -4708,14 +4783,14 @@ RGY_ERR NVEncFilterKfm::renderSuper30(RGYFrameInfo *pOutputFrame, int frame30Ind
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (event && superEvent() != nullptr) {
+    if (event && superEvent.valid()) {
         *event = superEvent;
     }
     pOutputFrame->picstruct = RGY_PICSTRUCT_FRAME;
     pOutputFrame->flags = RGY_FRAME_FLAG_NONE;
     writeFrameInfoDump("super30", pOutputFrame);
     const auto dumpSts = dumpStageFrame("super30", pOutputFrame, frame30Index, stream,
-        (superEvent() != nullptr) ? std::vector<RGYCudaEvent>{ superEvent } : std::vector<RGYCudaEvent>());
+        (superEvent.valid()) ? std::vector<RGYCudaEvent>{ superEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -4833,7 +4908,7 @@ RGY_ERR NVEncFilterKfm::removeCombeFields(RGYFrameInfo *pOutputFrame, const RGYF
     }
     std::vector<RGYCudaEvent> sourceWaitEvents = wait_events;
     for (const auto *s : teleSrc) {
-        if (s->paddedEvent() != nullptr) {
+        if (s->paddedEvent.valid()) {
             sourceWaitEvents.push_back(s->paddedEvent);
         }
     }
@@ -4857,7 +4932,7 @@ RGY_ERR NVEncFilterKfm::removeCombeFields(RGYFrameInfo *pOutputFrame, const RGYF
         }
         const auto waitHere = (iplane == 0)
             ? sourceWaitEvents
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4878,7 +4953,7 @@ RGY_ERR NVEncFilterKfm::removeCombeFields(RGYFrameInfo *pOutputFrame, const RGYF
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pDeintFrame);
@@ -4887,7 +4962,7 @@ RGY_ERR NVEncFilterKfm::removeCombeFields(RGYFrameInfo *pOutputFrame, const RGYF
     pOutputFrame->flags = RGY_FRAME_FLAG_NONE;
     writeFrameInfoDump(stageName, pOutputFrame);
     const auto dumpSts = dumpStageFrame(stageName, pOutputFrame, stageFrameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -4936,7 +5011,7 @@ RGY_ERR NVEncFilterKfm::patchCombe(RGYFrameInfo *pOutputFrame, const RGYFrameInf
         }
         const auto waitHere = (iplane == 0)
             ? wait_events
-            : (prevEvent() != nullptr ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+            : (prevEvent.valid() ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
         auto sts = kfmWaitEvents(stream, waitHere);
         if (sts != RGY_ERR_NONE) {
             return sts;
@@ -4951,7 +5026,7 @@ RGY_ERR NVEncFilterKfm::patchCombe(RGYFrameInfo *pOutputFrame, const RGYFrameInf
             return sts;
         }
     }
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     copyFramePropWithoutRes(pOutputFrame, pBaseFrame);
@@ -4961,7 +5036,7 @@ RGY_ERR NVEncFilterKfm::patchCombe(RGYFrameInfo *pOutputFrame, const RGYFrameInf
     const char *stage = (stageName && stageName[0]) ? stageName : "patch-combe";
     writeFrameInfoDump(stage, pOutputFrame);
     const auto dumpSts = dumpStageFrame(stage, pOutputFrame, frameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
@@ -5062,6 +5137,8 @@ RGY_ERR NVEncFilterKfm::resolveContainsCombeCount(KfmContainsCombeReadback& read
             return waitSts;
         }
     }
+    readback.count = *readback.countHost;
+    readback.countHost.reset();
     if (containsCombeCount) {
         *containsCombeCount = readback.count;
     }
@@ -5155,19 +5232,15 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     }
 
     auto workWaitEvents = wait_events;
-    if (m_switchFlagWorkEvent() != nullptr) {
+    if (m_switchFlagWorkEvent.valid()) {
         workWaitEvents.push_back(m_switchFlagWorkEvent);
     }
 
-    auto dumpSwitchWorkFrame = [&](const char *stage, const std::unique_ptr<CUMemBuf>& work, int width, int height, int pitch, const RGYCudaEvent& waitEvent) -> RGY_ERR {
+    auto dumpSwitchWorkFrame = [&](const char *stage, const std::unique_ptr<CUMemBuf>& work, int width, int height, int pitch) -> RGY_ERR {
         if (!stageDumpRequested(maskDumpFrameIndex) || !work) {
             return RGY_ERR_NONE;
         }
-        auto sts = kfmWaitEvents(stream, { waitEvent });
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-        sts = run_kfm_copy_u8_buffer_to_plane(&switchY, (const uint8_t *)work->ptr, pitch, width, height, stream);
+        auto sts = run_kfm_copy_u8_buffer_to_plane(&switchY, (const uint8_t *)work->ptr, pitch, width, height, stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_copy_u8_buffer_to_plane (%s): %s.\n"), char_to_tstring(stage).c_str(), get_err_mes(sts));
             return sts;
@@ -5201,16 +5274,6 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_combe_min: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    RGYCudaEvent combeEvent;
-    sts = kfmRecordEvent(stream, &combeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    sts = kfmWaitEvents(stream, { combeEvent });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
     sts = run_kfm_switch_flag_from_combe_min((uint8_t *)m_switchFlagWork[2]->ptr, flagPitch,
         (uint8_t *)m_switchFlagWork[3]->ptr, flagPitch,
         (const uint8_t *)m_switchFlagWork[0]->ptr, combeYPitch,
@@ -5223,76 +5286,26 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_from_combe_min: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    RGYCudaEvent fromCombeEvent;
-    sts = kfmRecordEvent(stream, &fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-from-combe-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, fromCombeEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    auto boxPass = [&](int dstIndex, int srcIndex, const RGYCudaEvent& waitEvent, const char *errStage, RGYCudaEvent *outEvent) -> RGY_ERR {
-        auto boxSts = kfmWaitEvents(stream, { waitEvent });
-        if (boxSts != RGY_ERR_NONE) {
-            return boxSts;
-        }
-        boxSts = run_kfm_switch_flag_box3x3_min((uint8_t *)m_switchFlagWork[dstIndex]->ptr, flagPitch,
-            (const uint8_t *)m_switchFlagWork[srcIndex]->ptr, flagPitch,
-            switchY.width, switchY.height,
-            innerWidth, innerHeight, stream);
-        if (boxSts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_switch_flag_box3x3_min (%s): %s.\n"), char_to_tstring(errStage).c_str(), get_err_mes(boxSts));
-            return boxSts;
-        }
-        return kfmRecordEvent(stream, outEvent);
+    // 中間処理とダンプ用のコピーは同じストリームで順に実行する。
+    const auto dumpPair = [&](int idx, const char *nameY, const char *nameC) {
+        auto err = dumpSwitchWorkFrame(nameY, m_switchFlagWork[idx], switchY.width, switchY.height, flagPitch);
+        if (err != RGY_ERR_NONE) return err;
+        return dumpSwitchWorkFrame(nameC, m_switchFlagWork[idx + 1], switchY.width, switchY.height, flagPitch);
     };
-
-    RGYCudaEvent boxY0Event;
-    sts = boxPass(0, 2, fromCombeEvent, "Y pass 0", &boxY0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-y", m_switchFlagWork[0], switchY.width, switchY.height, flagPitch, boxY0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxY1Event;
-    sts = boxPass(2, 0, boxY0Event, "Y pass 1", &boxY1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-y", m_switchFlagWork[2], switchY.width, switchY.height, flagPitch, boxY1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxC0Event;
-    sts = boxPass(1, 3, fromCombeEvent, "C pass 0", &boxC0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box1-c", m_switchFlagWork[1], switchY.width, switchY.height, flagPitch, boxC0Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    RGYCudaEvent boxC1Event;
-    sts = boxPass(3, 1, boxC0Event, "C pass 1", &boxC1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = dumpSwitchWorkFrame("switch-box2-c", m_switchFlagWork[3], switchY.width, switchY.height, flagPitch, boxC1Event);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-
-    sts = kfmWaitEvents(stream, { boxY1Event, boxC1Event });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
+    sts = dumpPair(2, "switch-from-combe-y", "switch-from-combe-c");
+    if (sts != RGY_ERR_NONE) return sts;
+    for (int pass = 0; pass < 2; pass++) {
+        const int dst = pass * 2, src = 2 - dst;
+        sts = run_kfm_switch_flag_box3x3_min(
+            (uint8_t *)m_switchFlagWork[dst]->ptr, (uint8_t *)m_switchFlagWork[dst + 1]->ptr,
+            (const uint8_t *)m_switchFlagWork[src]->ptr, (const uint8_t *)m_switchFlagWork[src + 1]->ptr,
+            flagPitch, switchY.width, switchY.height, innerWidth, innerHeight, stream);
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("KFM切替フラグの平滑化に失敗しました(段%d): %s。\n"), pass + 1, get_err_mes(sts));
+            return sts;
+        }
+        sts = pass == 0 ? dumpPair(dst, "switch-box1-y", "switch-box1-c") : dumpPair(dst, "switch-box2-y", "switch-box2-c");
+        if (sts != RGY_ERR_NONE) return sts;
     }
     RGYCudaEvent switchEvent;
     if (kfmUseFusedSwitchFlagBinaryExtend()) {
@@ -5362,28 +5375,10 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         }
         m_containsCombeCount = std::move(count);
     }
-    sts = run_kfm_contains_combe_init((uint32_t *)m_containsCombeCount->ptr, stream);
+    auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
+    sts = run_kfm_contains_combe(&switchY, &containsY, (uint32_t *)m_containsCombeCount->ptr, stream);
     if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_init: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    RGYCudaEvent initEvent;
-    sts = kfmRecordEvent(stream, &initEvent);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = kfmWaitEvents(stream, { switchEvent, initEvent });
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = run_kfm_contains_combe_count(&switchY, (uint32_t *)m_containsCombeCount->ptr, 128, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_count: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    RGYCudaEvent countEvent;
-    sts = kfmRecordEvent(stream, &countEvent);
-    if (sts != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("KFMのコーム数集計に失敗しました: %s。\n"), get_err_mes(sts));
         return sts;
     }
     auto cleanupContainsCombeReadback = [&]() {
@@ -5394,16 +5389,27 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     };
     if (containsCombeReadback) {
         containsCombeReadback->count = 0;
-        sts = kfmWaitEvents(stream, { countEvent });
-        if (sts != RGY_ERR_NONE) {
-            return sts;
+        // 読み戻しが未解決のバッファを避け、pinnedメモリの毎フレーム確保も避ける。
+        const auto hostIt = std::find_if(m_containsCombeReadbackPool.begin(), m_containsCombeReadbackPool.end(),
+            [](const std::shared_ptr<uint32_t>& buf) { return buf.use_count() == 1; });
+        if (hostIt != m_containsCombeReadbackPool.end()) {
+            containsCombeReadback->countHost = *hostIt;
+        } else {
+            uint32_t *host = nullptr;
+            sts = err_to_rgy(cudaMallocHost(reinterpret_cast<void **>(&host), sizeof(uint32_t)));
+            if (sts != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("KFMのコーム数読み戻し用ホストメモリを確保できません: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+            containsCombeReadback->countHost = std::shared_ptr<uint32_t>(host, cudahost_deleter());
+            m_containsCombeReadbackPool.push_back(containsCombeReadback->countHost);
         }
-        sts = err_to_rgy(cudaMemcpyAsync(&containsCombeReadback->count, m_containsCombeCount->ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        sts = err_to_rgy(cudaMemcpyAsync(containsCombeReadback->countHost.get(), m_containsCombeCount->ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to submit KFM contains-combe count readback: %s.\n"), get_err_mes(sts));
             return sts;
         }
-        sts = kfmRecordEvent(stream, &containsCombeReadback->event);
+        sts = containsCombeReadback->event.recordSync(stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to record KFM contains-combe count readback event: %s.\n"), get_err_mes(sts));
             const auto syncSts = err_to_rgy(cudaStreamSynchronize(stream));
@@ -5416,24 +5422,6 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         containsCombeReadback->submitted = true;
     }
 
-    auto containsY = getPlane(pContainsCombeFrame, RGY_PLANE_Y);
-    sts = kfmWaitEvents(stream, { countEvent });
-    if (sts != RGY_ERR_NONE) {
-        auto readSts = cleanupContainsCombeReadback();
-        if (readSts != RGY_ERR_NONE) {
-            return readSts;
-        }
-        return sts;
-    }
-    sts = run_kfm_contains_combe_mark(&containsY, (const uint32_t *)m_containsCombeCount->ptr, stream);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_contains_combe_mark: %s.\n"), get_err_mes(sts));
-        auto readSts = cleanupContainsCombeReadback();
-        if (readSts != RGY_ERR_NONE) {
-            return readSts;
-        }
-        return sts;
-    }
     RGYCudaEvent markEvent;
     sts = kfmRecordEvent(stream, &markEvent);
     if (sts != RGY_ERR_NONE) {
@@ -5467,7 +5455,7 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         return dumpSts;
     }
     if (!generateCombeMask) {
-        if (event && markEvent() != nullptr) {
+        if (event && markEvent.valid()) {
             *event = markEvent;
         }
         return RGY_ERR_NONE;
@@ -5532,7 +5520,7 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
     pCombeMaskFrame->picstruct = RGY_PICSTRUCT_FRAME;
     writeFrameInfoDump(combeMaskStage, pCombeMaskFrame);
     dumpSts = dumpStageFrame(combeMaskStage, pCombeMaskFrame, maskDumpFrameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         auto readSts = cleanupContainsCombeReadback();
         if (readSts != RGY_ERR_NONE) {
@@ -5541,7 +5529,7 @@ RGY_ERR NVEncFilterKfm::renderMaskBranch(RGYFrameInfo *pSwitchFlagFrame, RGYFram
         return dumpSts;
     }
     m_kfmProfile.fullCombeMaskGenerated++;
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     return RGY_ERR_NONE;
@@ -5607,12 +5595,12 @@ RGY_ERR NVEncFilterKfm::renderCombeMask(RGYFrameInfo *pCombeMaskFrame, const RGY
     writeFrameInfoDump(combeMaskStage, pCombeMaskFrame);
     const int maskDumpFrameIndex = pTelecineSuperFrame->inputFrameId >= 0 ? pTelecineSuperFrame->inputFrameId : m_timecodeFrameIndex;
     const auto dumpSts = dumpStageFrame(combeMaskStage, pCombeMaskFrame, maskDumpFrameIndex, stream,
-        (prevEvent() != nullptr) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
+        (prevEvent.valid()) ? std::vector<RGYCudaEvent>{ prevEvent } : std::vector<RGYCudaEvent>());
     if (dumpSts != RGY_ERR_NONE) {
         return dumpSts;
     }
     m_kfmProfile.fullCombeMaskGenerated++;
-    if (event && prevEvent() != nullptr) {
+    if (event && prevEvent.valid()) {
         *event = prevEvent;
     }
     return RGY_ERR_NONE;
@@ -5690,7 +5678,7 @@ RGY_ERR NVEncFilterKfm::getNrBase(int branch, int index, bool drain, cudaStream_
     if (sts != RGY_ERR_NONE) return sts;
     auto raw = &m_nrBaseWork[0]->frame;
     std::vector<RGYCudaEvent> waits;
-    if (reuseReady() != nullptr) waits.push_back(reuseReady);
+    if (reuseReady.valid()) waits.push_back(reuseReady);
     RGYCudaEvent ready;
     RGYKFM::Frame24Info film = {};
     if (branch == 0 && !rffImage) {
@@ -5700,12 +5688,12 @@ RGY_ERR NVEncFilterKfm::getNrBase(int branch, int index, bool drain, cudaStream_
         m_nextTelecine24Frame = savedFrame;
         m_nextTelecine24Pts = savedPts;
         if (sts != RGY_ERR_NONE) return sts;
-        if (ready() != nullptr) waits.push_back(ready);
+        if (ready.valid()) waits.push_back(ready);
         RGYFrameInfo *super = &m_nrSuperWork[0]->frame;
         RGYCudaEvent superEvent;
         sts = getCachedCleanSuper(KFM_CLEAN_SUPER_24, imageIndex, super, &super, drain, stream, waits, &superEvent);
         if (sts != RGY_ERR_NONE) return sts;
-        if (superEvent() != nullptr) waits.push_back(superEvent);
+        if (superEvent.valid()) waits.push_back(superEvent);
         sts = removeCombe24(&candidate->frame, raw, super, imageIndex, stream, waits, &ready);
         if (sts != RGY_ERR_NONE) return sts;
         const auto& result = m_analyzerOutputResults[clamp(imageIndex / 4, 0, (int)m_analyzerOutputResults.size() - 1)];
@@ -5713,7 +5701,7 @@ RGY_ERR NVEncFilterKfm::getNrBase(int branch, int index, bool drain, cudaStream_
     } else {
         const auto *source = findSourceByIndexExact(imageIndex);
         if (!source || !source->frame) return RGY_ERR_MORE_DATA;
-        if (source->event() != nullptr) waits.push_back(source->event);
+        if (source->event.valid()) waits.push_back(source->event);
         sts = kfmCopyFrame(&candidate->frame, &source->frame->frame, nullptr, stream, waits, &ready);
         if (sts != RGY_ERR_NONE) return sts;
         copyFramePropWithoutRes(&candidate->frame, &source->frame->frame);
@@ -5728,7 +5716,7 @@ RGY_ERR NVEncFilterKfm::getNrBase(int branch, int index, bool drain, cudaStream_
             if (sts != RGY_ERR_NONE) return sts;
         }
         waits.clear();
-        if (ready() != nullptr) waits.push_back(ready);
+        if (ready.valid()) waits.push_back(ready);
         const RGYFrameInfo *selected = &candidate->frame;
         if (branch == 0) selected = selectUcfDecomb24Frame(film, &candidate->frame, &waits).frame;
         else selected = selectUcfDecomb30Frame(index, &candidate->frame, &waits);
@@ -6058,7 +6046,7 @@ RGY_ERR NVEncFilterKfm::prepareNrMask(int branch, int index, bool drain, bool ne
         sts = getCachedCleanSuper(branch == 0 ? KFM_CLEAN_SUPER_24 : KFM_CLEAN_SUPER_30,
             neighbor, supers[i], &supers[i], drain, stream, {}, &ready);
         if (sts != RGY_ERR_NONE) return sts;
-        if (ready() != nullptr) maskWaits.push_back(ready);
+        if (ready.valid()) maskWaits.push_back(ready);
     }
     if (!supers[1]) return RGY_ERR_INVALID_CALL;
     if (!supers[0]) supers[0] = supers[1];
@@ -6258,7 +6246,7 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
     RGYCudaEvent nrEvent;
     if (m_nrFilter) {
         std::vector<RGYCudaEvent> nrWaitEvents;
-        if (frameEvent() != nullptr) {
+        if (frameEvent.valid()) {
             nrWaitEvents.push_back(frameEvent);
         }
         auto sts = runNrFilter(pFrame, &emitFrame, stream, nrWaitEvents, &nrEvent);
@@ -6266,7 +6254,7 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
             return sts;
         }
         if (!emitFrame) {
-            if (event && nrEvent() != nullptr) {
+            if (event && nrEvent.valid()) {
                 *event = nrEvent;
             }
             return RGY_ERR_NONE;
@@ -6277,9 +6265,9 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
         return RGY_ERR_INVALID_CALL;
     }
     std::vector<RGYCudaEvent> copyWaitEvents;
-    if (nrEvent() != nullptr) {
+    if (nrEvent.valid()) {
         copyWaitEvents.push_back(nrEvent);
-    } else if (frameEvent() != nullptr) {
+    } else if (frameEvent.valid()) {
         copyWaitEvents.push_back(frameEvent);
     }
     RGYCudaEvent outputEvent;
@@ -6288,7 +6276,7 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
-        sts = copyFrameAsync(outputFrame, emitFrame, stream);
+        sts = run_kfm_copy_frame(outputFrame, emitFrame, stream);
         if (sts != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM output frame: %s.\n"), get_err_mes(sts));
             return sts;
@@ -6303,7 +6291,7 @@ RGY_ERR NVEncFilterKfm::emitOutputFrame(RGYFrameInfo *pFrame, RGYFrameInfo **ppO
     }
     kfmEraseInternalFrameData(outputFrame);
     if (event) {
-        if (outputEvent() != nullptr) {
+        if (outputEvent.valid()) {
             *event = outputEvent;
         }
     }
@@ -6353,14 +6341,14 @@ RGY_ERR NVEncFilterKfm::queueVfrOutputFrame(const RGYFrameInfo *pFrame, cudaStre
         }
     }
     std::vector<RGYCudaEvent> copyWaitEvents;
-    if (frameEvent() != nullptr) {
+    if (frameEvent.valid()) {
         copyWaitEvents.push_back(frameEvent);
     }
     auto sts = kfmWaitEvents(stream, copyWaitEvents);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    sts = copyFrameAsync(pendingFrame, pFrame, stream);
+    sts = run_kfm_copy_frame(pendingFrame, pFrame, stream);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR delayed output frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -6425,7 +6413,7 @@ RGY_ERR NVEncFilterKfm::drainNrFilter(RGYFrameInfo **ppOutputFrames, int *pOutpu
     if (!emitFrame) {
         return RGY_ERR_NONE;
     }
-    if (event && nrEvent() != nullptr) {
+    if (event && nrEvent.valid()) {
         *event = nrEvent;
     }
     kfmEraseInternalFrameData(emitFrame);
@@ -6447,7 +6435,7 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
-    if (staticEvent() != nullptr) {
+    if (staticEvent.valid()) {
         mergeWaitEvents.push_back(staticEvent);
     }
     for (int i = 0; i < rtgmcOutNum; i++) {
@@ -6484,14 +6472,14 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
                     return RGY_ERR_INVALID_CALL;
                 }
                 auto directWaitEvents = wait_events;
-                if (sourceEntry->event() != nullptr) {
+                if (sourceEntry->event.valid()) {
                     directWaitEvents.push_back(sourceEntry->event);
                 }
                 auto directSts = kfmWaitEvents(stream, directWaitEvents);
                 if (directSts != RGY_ERR_NONE) {
                     return directSts;
                 }
-                directSts = copyFrameAsync(out, &sourceFrame, stream);
+                directSts = run_kfm_copy_frame(out, &sourceFrame, stream);
                 if (directSts != RGY_ERR_NONE) {
                     return directSts;
                 }
@@ -6517,7 +6505,7 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
             return RGY_ERR_INVALID_CALL;
         }
         auto frameWaitEvents = mergeWaitEvents;
-        if (sourceEntry->event() != nullptr) {
+        if (sourceEntry->event.valid()) {
             frameWaitEvents.push_back(sourceEntry->event);
         }
         const auto source = &sourceEntry->frame->frame;
@@ -6532,7 +6520,7 @@ RGY_ERR NVEncFilterKfm::processMainRtgmcOutputs(const NVEncFilterParamKfm& prm, 
                 return RGY_ERR_INVALID_CALL;
             }
             std::vector<RGYCudaEvent> ucfWaitEvents = frameWaitEvents;
-            if (mergeEvent() != nullptr) {
+            if (mergeEvent.valid()) {
                 ucfWaitEvents.push_back(mergeEvent);
             }
             sts = resolveUcfNoiseResults((nominalN60 >> 1) + 3, stream);
@@ -6579,7 +6567,7 @@ RGY_ERR NVEncFilterKfm::drainMainRtgmcBranch(const NVEncFilterParamKfm& prm, RGY
             return sts;
         }
         std::vector<RGYCudaEvent> processWaitEvents;
-        if (rtgmcEvent() != nullptr) {
+        if (rtgmcEvent.valid()) {
             processWaitEvents.push_back(rtgmcEvent);
         }
         sts = processMainRtgmcOutputs(prm, rtgmcOutFrames, rtgmcOutNum, true, ppOutputFrames, pOutputFrameNum, stream, processWaitEvents, event);
@@ -6621,7 +6609,8 @@ RGY_ERR NVEncFilterKfm::analyzeUcfNoiseDebug(cudaStream_t stream) {
 
 RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, const KfmCachedUcfNoise& noise1, const KfmCachedUcfNoise& noise2,
     const KfmCachedSource& source0, const KfmCachedSource& source1, cudaStream_t stream) {
-    if (!noise0.frame || !noise1.frame || !noise2.frame || !source0.paddedFrame || !source1.paddedFrame) {
+    if ((!noise0.frame && !noise0.constantNoise) || (!noise1.frame && !noise1.constantNoise)
+        || (!noise2.frame && !noise2.constantNoise) || !source0.paddedFrame || !source1.paddedFrame) {
         return RGY_ERR_INVALID_CALL;
     }
 
@@ -6631,20 +6620,40 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
     pending.meta.srch = source0.frame->frame.height;
     pending.meta.srcUVw = pending.meta.srcw >> 1;
     pending.meta.srcUVh = pending.meta.srch >> 1;
-    const auto noiseY = getPlane(&noise0.frame->frame, RGY_PLANE_Y);
-    const auto noiseUV = (RGY_CSP_PLANES[noise0.frame->frame.csp] > 1) ? getPlane(&noise0.frame->frame, RGY_PLANE_U) : RGYFrameInfo();
+    // 定数noiseでも、判定の正規化とデバッグ出力に使うcrop後の寸法は従来どおり保持する。
+    auto noiseInfo = noise0.frame ? noise0.frame->frame : source0.frame->frame;
+    if (noise0.constantNoise) {
+        noiseInfo.width -= 8;
+        noiseInfo.height = (noiseInfo.height >> 1) - 8;
+        noiseInfo.singleAlloc = false;
+    }
+    const auto noiseY = getPlane(&noiseInfo, RGY_PLANE_Y);
+    const auto noiseUV = (RGY_CSP_PLANES[noiseInfo.csp] > 1) ? getPlane(&noiseInfo, RGY_PLANE_U) : RGYFrameInfo();
     pending.meta.noisew = noiseY.width;
     pending.meta.noiseh = noiseY.height;
-    pending.meta.noiseUVw = noiseUV.ptr[0] ? (kfmCspHasInterleavedUV(noise0.frame->frame.csp) ? (noiseUV.width >> 1) : noiseUV.width) : 0;
+    pending.meta.noiseUVw = noiseUV.ptr[0] ? (kfmCspHasInterleavedUV(noiseInfo.csp) ? (noiseUV.width >> 1) : noiseUV.width) : 0;
     pending.meta.noiseUVh = noiseUV.ptr[0] ? noiseUV.height : 0;
 
-    if (kfmUseFusedUcfPreprocess() && !stageDumpRequested(noise0.fieldIndex)) {
-        const int planes = RGY_CSP_PLANES[noise0.frame->frame.csp];
+    // ダンプ対象の境界で実画像と定数のエントリが混在しても、Gaussなしのnoise和はすべて0。
+    const bool constantNoise = noise0.constantNoise || noise1.constantNoise || noise2.constantNoise;
+    if (constantNoise || (kfmUseFusedUcfPreprocess() && !stageDumpRequested(noise0.fieldIndex))) {
+        const int planes = RGY_CSP_PLANES[noiseInfo.csp];
+        const auto noisePlane = [&](const KfmCachedUcfNoise& noise, RGY_PLANE plane) {
+            RGYFrameInfo info;
+            info.csp = noiseInfo.csp;
+            return constantNoise ? info : getPlane(&noise.frame->frame, plane);
+        };
         int capacity = 0;
         for (int i = 0; i < planes; i++) {
-            const auto n = getPlane(&noise0.frame->frame, (RGY_PLANE)i);
+            const auto n = noisePlane(noise0, (RGY_PLANE)i);
             const auto d = getPlane(&source0.paddedFrame->frame, (RGY_PLANE)i);
-            capacity += divCeil(std::max(n.width, d.width) >> 2, 128) * divCeil(std::max(n.height, d.height), 8);
+            const int vpad = KFM_SOURCE_VPAD >> ((i != 0 && RGY_CSP_CHROMA_FORMAT[d.csp] == RGY_CHROMAFMT_YUV420) ? 1 : 0);
+            const int height = d.height - 2 * vpad;
+            const int nw4 = (n.width & 3) ? 0 : n.width >> 2;
+            const int dw4 = (d.width & 3) ? 0 : d.width >> 2;
+            if (std::max(nw4, dw4) > 0 && std::max(n.height, height) > 0) {
+                capacity += divCeil(std::max(nw4, dw4), 128) * divCeil(std::max(n.height, height), 8);
+            }
         }
         pending.partialBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * capacity);
         pending.resultBuf = acquireUcfNoiseResultBuf(sizeof(RGYKFM::NoiseResult) * 2);
@@ -6654,9 +6663,9 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
         int offset = 0, lumaCount = 0;
         for (int i = 0; i < planes; i++) {
             const auto plane = (RGY_PLANE)i;
-            const auto n0 = getPlane(&noise0.frame->frame, plane);
-            const auto n1 = getPlane(&noise1.frame->frame, plane);
-            const auto n2 = getPlane(&noise2.frame->frame, plane);
+            const auto n0 = noisePlane(noise0, plane);
+            const auto n1 = noisePlane(noise1, plane);
+            const auto n2 = noisePlane(noise2, plane);
             const auto d0 = getPlane(&source0.paddedFrame->frame, plane);
             const auto d1 = getPlane(&source1.paddedFrame->frame, plane);
             const int vpad = KFM_SOURCE_VPAD >> ((i != 0 && RGY_CSP_CHROMA_FORMAT[d0.csp] == RGY_CHROMAFMT_YUV420) ? 1 : 0);
@@ -6746,7 +6755,7 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
         }
         pending.segments.push_back({ offset, count, resultPlane });
         offset += count;
-        if (event() != nullptr) {
+        if (event.valid()) {
             events.push_back(event);
         }
         return RGY_ERR_NONE;
@@ -6783,16 +6792,16 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
         }
         pending.segments.push_back({ offset, count, resultPlane });
         offset += count;
-        if (event() != nullptr) {
+        if (event.valid()) {
             events.push_back(event);
         }
         return RGY_ERR_NONE;
     };
 
     std::vector<RGYCudaEvent> noiseWaits;
-    if (noise0.event() != nullptr) noiseWaits.push_back(noise0.event);
-    if (noise1.event() != nullptr) noiseWaits.push_back(noise1.event);
-    if (noise2.event() != nullptr) noiseWaits.push_back(noise2.event);
+    if (noise0.event.valid()) noiseWaits.push_back(noise0.event);
+    if (noise1.event.valid()) noiseWaits.push_back(noise1.event);
+    if (noise2.event.valid()) noiseWaits.push_back(noise2.event);
     auto sts = launchNoise(RGY_PLANE_Y, 0, noiseWaits);
     if (sts != RGY_ERR_NONE) return sts;
     const bool interleavedUV = kfmCspHasInterleavedUV(noise0.frame->frame.csp);
@@ -6807,8 +6816,8 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
     }
 
     std::vector<RGYCudaEvent> diffWaits;
-    if (source0.paddedEvent() != nullptr) diffWaits.push_back(source0.paddedEvent);
-    if (source1.paddedEvent() != nullptr) diffWaits.push_back(source1.paddedEvent);
+    if (source0.paddedEvent.valid()) diffWaits.push_back(source0.paddedEvent);
+    if (source1.paddedEvent.valid()) diffWaits.push_back(source1.paddedEvent);
     sts = launchDiff(RGY_PLANE_Y, 0, diffWaits);
     if (sts != RGY_ERR_NONE) return sts;
     if (interleavedUV) {
@@ -6830,7 +6839,7 @@ RGY_ERR NVEncFilterKfm::submitUcfNoiseResult(const KfmCachedUcfNoise& noise0, co
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM UCF noise result buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    sts = kfmRecordEvent(stream, &pending.event);
+    sts = pending.event.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -6987,11 +6996,18 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             pending.reusePrevious = src[i]->sourceIndex == previous.tailSourceIndices[i];
         }
     }
-    pending.countBuf = std::make_unique<CUMemBufPair>(countBytes);
-    auto sts = pending.countBuf->alloc();
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to allocate KFM FMCount buffer: %s.\n"), get_err_mes(sts));
-        return sts;
+    if (!m_fmCountBufPool.empty()) {
+        pending.countBuf = std::move(m_fmCountBufPool.front());
+        m_fmCountBufPool.pop_front();
+    }
+    RGY_ERR sts = RGY_ERR_NONE;
+    if (!pending.countBuf) {
+        pending.countBuf = std::make_unique<CUMemBufPair>(countBytes);
+        sts = pending.countBuf->alloc();
+        if (sts != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate KFM FMCount buffer: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
     }
     sts = err_to_rgy(cudaMemsetAsync(pending.countBuf->ptrDevice, 0, countBytes, stream));
     if (sts != RGY_ERR_NONE) {
@@ -6999,11 +7015,34 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
         return sts;
     }
 
-    for (int pair = pending.reusePrevious ? 4 : 0; pair < KFM_FMCOUNT_PAIRS; pair++) {
+    // 連続する組は入力2枚を共有する。全プレーンを同じストリームで処理するので入力ごとに1度だけ待つ。
+    const int firstPair = pending.reusePrevious ? 4 : 0;
+    std::vector<RGYCudaEvent> countWaitEvents;
+    for (int i = firstPair; i < KFM_FMCOUNT_SOURCE_FRAMES; i++) {
+        if (src[i]->event.valid()) {
+            countWaitEvents.push_back(src[i]->event);
+        }
+    }
+    sts = kfmWaitEvents(stream, countWaitEvents);
+    if (sts != RGY_ERR_NONE) {
+        return sts;
+    }
+    std::array<KfmSourceSlot *, KFM_FMCOUNT_PAIRS> written = {};
+    for (int pair = firstPair; pair < KFM_FMCOUNT_PAIRS; pair++) {
         const auto csp = src[pair + 1]->frame->frame.csp;
         const bool interleavedUV = kfmCspHasInterleavedUV(csp);
         const int targetPlanes = (RGY_CSP_PLANES[csp] >= 3) ? 3 : (interleavedUV ? 3 : 1);
         const int countParity = kfmFrameParity(&src[3]->frame->frame);
+        const auto& center = *src[pair + 1];
+        const auto& frame = center.frame->frame;
+        const size_t sizeY = (size_t)(frame.width >> 2) * (frame.height >> 2);
+        auto *slot = center.slot.get();
+        uchar4 *clean = nullptr;
+        // 前後がクランプされず、色差も4画素単位で処理できる場合だけ保存する。
+        if (slot && slot->clean && !slot->cleanReady()
+            && src[pair]->sourceIndex == center.sourceIndex - 1 && src[pair + 2]->sourceIndex == center.sourceIndex + 1) {
+            clean = slot->clean;
+        }
         for (int iplane = 0; iplane < targetPlanes; iplane++) {
             const bool interleavedChroma = interleavedUV && iplane > 0;
             const auto plane = interleavedChroma ? RGY_PLANE_U : (RGY_PLANE)iplane;
@@ -7014,6 +7053,7 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             const auto curSrc0 = prevSrc1;
             const auto curSrc1 = getPlane(&src[pair + 2]->frame->frame, plane);
             if (!prevSrc0.ptr[0] || !prevSrc1.ptr[0] || !curSrc1.ptr[0]) {
+                clean = nullptr;
                 continue;
             }
             if (prevSrc0.width != prevSrc1.width || prevSrc0.height != prevSrc1.height
@@ -7024,22 +7064,8 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
             const int gridWidth = (prevSrc0.width / pixelStep) >> 2;
             const int gridHeight = prevSrc0.height >> 2;
             if (gridWidth < 2 || gridHeight < 2) {
+                clean = nullptr;
                 continue;
-            }
-
-            std::vector<RGYCudaEvent> countWaitEvents;
-            if (src[pair + 0]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 0]->event);
-            }
-            if (src[pair + 1]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 1]->event);
-            }
-            if (src[pair + 2]->event() != nullptr) {
-                countWaitEvents.push_back(src[pair + 2]->event);
-            }
-            sts = kfmWaitEvents(stream, countWaitEvents);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
             }
 
             const bool chroma = iplane > 0;
@@ -7057,22 +7083,25 @@ RGY_ERR NVEncFilterKfm::submitFMCounts(int cycle, bool drain, cudaStream_t strea
                 countParity,
                 pixelStep, pixelOffset,
                 threshMove, threshShima, threshShima * 3, cleanThresh,
-                stream);
+                (clean && iplane > 0) ? clean + sizeY + (iplane - 1) * (sizeY / 4) : clean, stream);
             if (sts != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("error at kernel_kfm_analyze_count_cmflags_clean (pair %d, plane %d): %s.\n"), pair, iplane, get_err_mes(sts));
                 return sts;
             }
         }
-
+        if (clean) written[pair] = slot;
     }
     sts = err_to_rgy(cudaMemcpyAsync(pending.countBuf->ptrHost, pending.countBuf->ptrDevice, countBytes, cudaMemcpyDeviceToHost, stream));
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM FMCount buffer: %s.\n"), get_err_mes(sts));
         return sts;
     }
-    sts = kfmRecordEvent(stream, &pending.event);
+    sts = pending.event.recordSync(stream);
     if (sts != RGY_ERR_NONE) {
         return sts;
+    }
+    for (auto *slot : written) {
+        if (slot) slot->cleanReady = pending.event;
     }
     m_pendingFMCounts.push_back(std::move(pending));
     return RGY_ERR_NONE;
@@ -7131,6 +7160,10 @@ RGY_ERR NVEncFilterKfm::readbackFMCounts(std::array<RGYKFM::FMCount, 18>& counts
     }
     m_previousFMCounts = counts;
     m_previousFMCountCycle = pending.cycle;
+    if (m_fmCountBufPool.size() < 4) {
+        // 読み戻しイベントの完了後なので、次の周期で安全に再利用できる。
+        m_fmCountBufPool.push_back(std::move(pending.countBuf));
+    }
     m_pendingFMCounts.pop_front();
     return RGY_ERR_NONE;
 }
@@ -7604,7 +7637,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         }
         *pOutputFrameNum = 0;
         std::vector<RGYCudaEvent> processWaitEvents;
-        if (rtgmcEvent() != nullptr) {
+        if (rtgmcEvent.valid()) {
             processWaitEvents.push_back(rtgmcEvent);
         }
         sts = processMainRtgmcOutputs(*prm, rtgmcOutFrames, rtgmcOutNum, pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr,
@@ -7628,6 +7661,13 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
     }
 
     if (prm->kfm.mode == VppKfmMode::VFR) {
+        if (!m_deint60IntermediateQueue.empty() && lazyDeint60Enabled(*prm) && !branchNrEnabled(*prm)) {
+            // 出力済み区間は前後レーンの巻き戻しに使う近傍だけを残す。
+            // その場で作り直した古い画像を消費前に捨てないよう、入力呼び出しの境界で回収する。
+            const int priming = std::max(m_before60Lane.requiredPrimingSourceFrames(), m_after60Lane.requiredPrimingSourceFrames());
+            const int lookbehind = KFM_VFR_SOURCE_TRIM_LOOKBEHIND + priming + KFM_UCF_SHARED_ANALYSIS_SOURCE_DELAY;
+            trimDeint60Intermediates((m_nextSwitchN60 >> 1) - lookbehind);
+        }
         auto sts = RGY_ERR_NONE;
         if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
             sts = analyzeAvailableSource(true, stream);
@@ -7687,7 +7727,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             if (copySts != RGY_ERR_NONE) {
                 return copySts;
             }
-            copySts = copyFrameAsync(dst, src, stream);
+            copySts = run_kfm_copy_frame(dst, src, stream);
             if (copySts != RGY_ERR_NONE) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM VFR %s frame: %s.\n"), label, get_err_mes(copySts));
                 return copySts;
@@ -7863,7 +7903,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 }
 
                 std::vector<RGYCudaEvent> removeWaitEvents = superWaitEvents;
-                if (superEvent() != nullptr) {
+                if (superEvent.valid()) {
                     removeWaitEvents.push_back(superEvent);
                 }
                 RGYFrameInfo *superPrev24 = super24;
@@ -7887,7 +7927,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     if (sts != RGY_ERR_NONE) {
                         return sts;
                     }
-                    if (prevSuperEvent() != nullptr) {
+                    if (prevSuperEvent.valid()) {
                         maskWaitEvents.push_back(prevSuperEvent);
                     }
                 }
@@ -7905,7 +7945,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         break;
                     } else if (sts != RGY_ERR_NONE) {
                         return sts;
-                    } else if (nextSuperEvent() != nullptr) {
+                    } else if (nextSuperEvent.valid()) {
                         maskWaitEvents.push_back(nextSuperEvent);
                     }
                 } else if (!drain) {
@@ -7936,7 +7976,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (fullCombeMaskGenerated && maskEvent() != nullptr) {
+                if (fullCombeMaskGenerated && maskEvent.valid()) {
                     removeWaitEvents.push_back(maskEvent);
                 }
                 auto resolveContainsCombeDuration = [&]() -> RGY_ERR {
@@ -7967,7 +8007,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     resolveContainsCombeCount(containsCombeReadback, nullptr);
                     return sts;
                 }
-                if (deintEvent() != nullptr) {
+                if (deintEvent.valid()) {
                     removeWaitEvents.push_back(deintEvent);
                 }
 
@@ -7997,7 +8037,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     const int patchN60 = patchCombe24Enabled ? outputTiming.start60 : -1;
                     if (patchN60 >= 0 && containsCombeCount > 0) {
                         std::vector<RGYCudaEvent> patchWaitEvents = removeWaitEvents;
-                        if (outputEvent() != nullptr) {
+                        if (outputEvent.valid()) {
                             patchWaitEvents.push_back(outputEvent);
                         }
                         sts = ensureDeint60Range(patchN60, patchN60 + 1);
@@ -8018,7 +8058,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                     return sts;
                                 }
                                 fullCombeMaskGenerated = true;
-                                if (fullMaskEvent() != nullptr) {
+                                if (fullMaskEvent.valid()) {
                                     patchWaitEvents.push_back(fullMaskEvent);
                                 }
                             }
@@ -8047,7 +8087,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         const auto& ucfResult = m_analyzerOutputResults[clamp(frame24Cycle, 0, (int)m_analyzerOutputResults.size() - 1)];
                         const auto frameInfo = m_analyzer->patterns().getFrame24(ucfResult.pattern, outputTiming.frame24Index);
                         std::vector<RGYCudaEvent> ucfWaitEvents;
-                        if (outputEvent() != nullptr) {
+                        if (outputEvent.valid()) {
                             ucfWaitEvents.push_back(outputEvent);
                         }
                         const int lastUcfN60 = frameInfo.cycleIndex * 10 + frameInfo.fieldStartIndex + frameInfo.numFields - 2;
@@ -8104,7 +8144,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                 }
                                 auto dweaveSuper = &m_telecineSuperFrames[ucfSuperIndex]->frame;
                                 std::vector<RGYCudaEvent> dweaveSuperWaitEvents = ucfWaitEvents;
-                                if (dweaveEvent() != nullptr) {
+                                if (dweaveEvent.valid()) {
                                     dweaveSuperWaitEvents.push_back(dweaveEvent);
                                 }
                                 RGYCudaEvent dweaveSuperEvent;
@@ -8116,7 +8156,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                 } else {
                                     writeFrameInfoDump("ucf24-dweave-super", dweaveSuper);
                                     sts = dumpStageFrame("ucf24-dweave-super", dweaveSuper, ucf24.n60, stream,
-                                        (dweaveSuperEvent() != nullptr) ? std::vector<RGYCudaEvent>{ dweaveSuperEvent } : std::vector<RGYCudaEvent>());
+                                        (dweaveSuperEvent.valid()) ? std::vector<RGYCudaEvent>{ dweaveSuperEvent } : std::vector<RGYCudaEvent>());
                                     if (sts != RGY_ERR_NONE) {
                                         return sts;
                                     }
@@ -8125,10 +8165,10 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                         return RGY_ERR_INVALID_CALL;
                                     }
                                     std::vector<RGYCudaEvent> dweaveRemoveWaitEvents = ucfWaitEvents;
-                                    if (dweaveEvent() != nullptr) {
+                                    if (dweaveEvent.valid()) {
                                         dweaveRemoveWaitEvents.push_back(dweaveEvent);
                                     }
-                                    if (dweaveSuperEvent() != nullptr) {
+                                    if (dweaveSuperEvent.valid()) {
                                         dweaveRemoveWaitEvents.push_back(dweaveSuperEvent);
                                     }
                                     RGYCudaEvent ucfEvent;
@@ -8192,7 +8232,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     break;
                 }
                 std::vector<RGYCudaEvent> deintWaitEvents;
-                if (source->event() != nullptr) {
+                if (source->event.valid()) {
                     deintWaitEvents.push_back(source->event);
                 }
                 auto deint30 = nextWorkFrame();
@@ -8205,7 +8245,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 // super/countは元のsourceから計算する。画像コピーだけをcount投入後へ遅らせる。
                 // super不足のfallbackも同じ処理を呼び、重複投入しない。
                 auto queueDeint30Copy = [&]() -> RGY_ERR {
-                    if (deintEvent() != nullptr) { return RGY_ERR_NONE; }
+                    if (deintEvent.valid()) { return RGY_ERR_NONE; }
                     auto copySts = copyFrameWithEvent(deint30, &source->frame->frame, deintWaitEvents, &deintEvent, _T("deint30 source"));
                     if (copySts != RGY_ERR_NONE) {
                         return copySts;
@@ -8238,10 +8278,9 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 std::vector<RGYCudaEvent> copyWaitEvents;
                 const bool patchCombe30Enabled = kfmDeint60BranchEnabled() && m_deint60Rtgmc;
                 bool patched30 = false;
-                bool baseCopyQueued30 = false;
                 if (superSts == RGY_ERR_NONE) {
                     std::vector<RGYCudaEvent> maskWaitEvents;
-                    if (superEvent() != nullptr) {
+                    if (superEvent.valid()) {
                         maskWaitEvents.push_back(superEvent);
                     }
                     RGYFrameInfo *superPrev30 = super30;
@@ -8266,7 +8305,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                             return sts;
                         }
                         superPrev30 = candidatePrev30;
-                        if (prevSuperEvent() != nullptr) {
+                        if (prevSuperEvent.valid()) {
                             maskWaitEvents.push_back(prevSuperEvent);
                         }
                     }
@@ -8283,7 +8322,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         }
                         if (sts == RGY_ERR_NONE) {
                             superNext30 = candidateNext30;
-                            if (nextSuperEvent() != nullptr) {
+                            if (nextSuperEvent.valid()) {
                                 maskWaitEvents.push_back(nextSuperEvent);
                             }
                         }
@@ -8309,7 +8348,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     if (sts != RGY_ERR_NONE) {
                         return sts;
                     }
-                    if (fullCombeMaskGenerated && maskEvent() != nullptr) {
+                    if (fullCombeMaskGenerated && maskEvent.valid()) {
                         copyWaitEvents.push_back(maskEvent);
                     }
                     sts = queueDeint30Copy();
@@ -8317,17 +8356,8 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         resolveContainsCombeCount(containsCombeReadback, nullptr);
                         return sts;
                     }
-                    if (deintEvent() != nullptr) {
+                    if (deintEvent.valid()) {
                         copyWaitEvents.push_back(deintEvent);
-                    }
-                    if (!prm->kfm.ucf) {
-                        sts = copyFrameWithEvent(out, deint30, copyWaitEvents, &outputEvent, _T("deint30 output"));
-                        if (sts != RGY_ERR_NONE) {
-                            resolveContainsCombeCount(containsCombeReadback, nullptr);
-                            return sts;
-                        }
-                        copyFramePropWithoutRes(out, deint30);
-                        baseCopyQueued30 = true;
                     }
                     sts = resolveContainsCombeCount(containsCombeReadback, needsContainsCombeCount ? &containsCombeCount : nullptr);
                     if (sts != RGY_ERR_NONE) {
@@ -8338,8 +8368,9 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         applyCombedSingleFrameDuration(outputTiming);
                     }
                     if (patchCombe30Enabled && containsCombeCount > 0) {
+                        // patchCombeは全planeを描画するため、出力の事前コピーは不要。
                         std::vector<RGYCudaEvent> patchWaitEvents = copyWaitEvents;
-                        if (outputEvent() != nullptr) {
+                        if (outputEvent.valid()) {
                             patchWaitEvents.push_back(outputEvent);
                         }
                         const int patchN60 = outputTiming.start60;
@@ -8361,7 +8392,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                 return sts;
                             }
                             fullCombeMaskGenerated = true;
-                            if (fullMaskEvent() != nullptr) {
+                            if (fullMaskEvent.valid()) {
                                 patchWaitEvents.push_back(fullMaskEvent);
                             }
                         }
@@ -8377,10 +8408,10 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     }
                 }
                 if (!patched30) {
-                    if (deintEvent() == nullptr) {
+                    if (!deintEvent.valid()) {
                         sts = queueDeint30Copy();
                         if (sts != RGY_ERR_NONE) { return sts; }
-                        if (deintEvent() != nullptr) { copyWaitEvents.push_back(deintEvent); }
+                        if (deintEvent.valid()) { copyWaitEvents.push_back(deintEvent); }
                     }
                     const RGYFrameInfo *ucf30 = deint30;
                     if (prm->kfm.ucf) {
@@ -8400,11 +8431,11 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         }
                         ucf30 = selectUcfDecomb30Frame(outputTiming.sourceIndex, deint30, &copyWaitEvents);
                     }
-                    if (!baseCopyQueued30 && ucf30 == deint30) {
+                    if (ucf30 == deint30) {
                         // 完成済みの同じwork画像はコピーせず、既存のpending/output枠へ移管する。
                         out = deint30;
                         outputEvent = deintEvent;
-                    } else if (!baseCopyQueued30) {
+                    } else {
                         sts = copyFrameWithEvent(out, ucf30, copyWaitEvents, &outputEvent, _T("deint30 output"));
                         if (sts != RGY_ERR_NONE) {
                             return sts;
@@ -8417,7 +8448,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     break;
                 }
                 std::vector<RGYCudaEvent> copyWaitEvents;
-                if (source->event() != nullptr) {
+                if (source->event.valid()) {
                     copyWaitEvents.push_back(source->event);
                 }
                 out = nextWorkFrame();
@@ -8564,7 +8595,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 const auto *source = findSourceByIndex(boundaryField >> 1);
                 if (source && source->frame && source->frame->frame.ptr[0]) {
                     holdFrame = &source->frame->frame;
-                    if (source->event() != nullptr) {
+                    if (source->event.valid()) {
                         holdWaitEvents.push_back(source->event);
                     }
                 }
@@ -8580,7 +8611,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             if (holdSts != RGY_ERR_NONE) {
                 return holdSts;
             }
-            holdSts = copyFrameAsync(out, holdFrame, stream);
+            holdSts = run_kfm_copy_frame(out, holdFrame, stream);
             if (holdSts != RGY_ERR_NONE) {
                 return holdSts;
             }
@@ -8785,7 +8816,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             }
 
             std::vector<RGYCudaEvent> superWaitEvents;
-            if (deintEvent() != nullptr) {
+            if (deintEvent.valid()) {
                 superWaitEvents.push_back(deintEvent);
             }
             RGYCudaEvent superEvent;
@@ -8798,7 +8829,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             }
 
             std::vector<RGYCudaEvent> removeWaitEvents = superWaitEvents;
-            if (superEvent() != nullptr) {
+            if (superEvent.valid()) {
                 removeWaitEvents.push_back(superEvent);
             }
             RGYFrameInfo *superPrev24 = super24;
@@ -8833,7 +8864,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (prevSuperEvent() != nullptr) {
+                if (prevSuperEvent.valid()) {
                     maskWaitEvents.push_back(prevSuperEvent);
                 }
             }
@@ -8852,7 +8883,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                 if (sts != RGY_ERR_NONE) {
                     return sts;
                 }
-                if (nextSuperEvent() != nullptr) {
+                if (nextSuperEvent.valid()) {
                     maskWaitEvents.push_back(nextSuperEvent);
                 }
             } else if (!nextIsRff && !drain) {
@@ -8881,7 +8912,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
-            if (fullCombeMaskGenerated && maskEvent() != nullptr) {
+            if (fullCombeMaskGenerated && maskEvent.valid()) {
                 removeWaitEvents.push_back(maskEvent);
             }
             if (auto debugOut = kfmDebugStageFrame(prm->kfm.debugStage, switchFlag, containsCombe, combeMask)) {
@@ -8917,7 +8948,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         }
                     }
                     std::vector<RGYCudaEvent> patchWaitEvents = removeWaitEvents;
-                    if (outputEvent() != nullptr) {
+                    if (outputEvent.valid()) {
                         patchWaitEvents.push_back(outputEvent);
                     }
                     if (!fullCombeMaskGenerated) {
@@ -8927,7 +8958,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                             return sts;
                         }
                         fullCombeMaskGenerated = true;
-                        if (fullMaskEvent() != nullptr) {
+                        if (fullMaskEvent.valid()) {
                             patchWaitEvents.push_back(fullMaskEvent);
                         }
                     }
@@ -8969,7 +9000,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                     const auto& ucfResult = m_analyzerOutputResults[clamp(frame24Cycle, 0, (int)m_analyzerOutputResults.size() - 1)];
                     const auto frameInfo = m_analyzer->patterns().getFrame24(ucfResult.pattern, frame24Index);
                     std::vector<RGYCudaEvent> ucfWaitEvents;
-                    if (outputEvent() != nullptr) {
+                    if (outputEvent.valid()) {
                         ucfWaitEvents.push_back(outputEvent);
                     }
                     const int lastUcfN60 = frameInfo.cycleIndex * 10 + frameInfo.fieldStartIndex + frameInfo.numFields - 2;
@@ -8998,7 +9029,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                         if (copySts != RGY_ERR_NONE) {
                             return copySts;
                         }
-                        copySts = copyFrameAsync(ucfOut, ucf24.frame, stream);
+                        copySts = run_kfm_copy_frame(ucfOut, ucf24.frame, stream);
                         if (copySts != RGY_ERR_NONE) {
                             AddMessage(RGY_LOG_ERROR, _T("failed to copy KFM UCF24 frame: %s.\n"), get_err_mes(copySts));
                             return copySts;
@@ -9039,7 +9070,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                             }
                             auto dweaveSuper = &m_telecineSuperFrames[ucfSuperIndex]->frame;
                             std::vector<RGYCudaEvent> dweaveSuperWaitEvents = ucfWaitEvents;
-                            if (dweaveEvent() != nullptr) {
+                            if (dweaveEvent.valid()) {
                                 dweaveSuperWaitEvents.push_back(dweaveEvent);
                             }
                             RGYCudaEvent dweaveSuperEvent;
@@ -9051,7 +9082,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                             } else {
                                 writeFrameInfoDump("ucf24-dweave-super", dweaveSuper);
                                 sts = dumpStageFrame("ucf24-dweave-super", dweaveSuper, ucf24.n60, stream,
-                                    (dweaveSuperEvent() != nullptr) ? std::vector<RGYCudaEvent>{ dweaveSuperEvent } : std::vector<RGYCudaEvent>());
+                                    (dweaveSuperEvent.valid()) ? std::vector<RGYCudaEvent>{ dweaveSuperEvent } : std::vector<RGYCudaEvent>());
                                 if (sts != RGY_ERR_NONE) {
                                     return sts;
                                 }
@@ -9060,10 +9091,10 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
                                     return RGY_ERR_INVALID_CALL;
                                 }
                                 std::vector<RGYCudaEvent> dweaveRemoveWaitEvents = ucfWaitEvents;
-                                if (dweaveEvent() != nullptr) {
+                                if (dweaveEvent.valid()) {
                                     dweaveRemoveWaitEvents.push_back(dweaveEvent);
                                 }
-                                if (dweaveSuperEvent() != nullptr) {
+                                if (dweaveSuperEvent.valid()) {
                                     dweaveRemoveWaitEvents.push_back(dweaveSuperEvent);
                                 }
                                 RGYCudaEvent ucfEvent;
@@ -9168,7 +9199,7 @@ RGY_ERR NVEncFilterKfm::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         ppOutputFrames[0] = &pOutFrame->frame;
     }
     *pOutputFrameNum = 1;
-    sts = copyFrameAsync(ppOutputFrames[0], pInputFrame, stream);
+    sts = run_kfm_copy_frame(ppOutputFrames[0], pInputFrame, stream);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy input frame: %s.\n"), get_err_mes(sts));
         return sts;
@@ -9300,6 +9331,7 @@ void NVEncFilterKfm::close() {
     m_ucfNoiseResultBufPool.clear();
     m_ucfNoiseResultCache.clear();
     m_pendingVfrOutputs.clear();
+    invalidateStaticFlagCache();
     m_staticFlag.reset();
     for (auto& frame : m_staticWorkFrames) {
         frame.reset();
@@ -9356,6 +9388,7 @@ void NVEncFilterKfm::close() {
     }
     m_switchFlagWorkEvent = RGYCudaEvent();
     m_containsCombeCount.reset();
+    m_containsCombeReadbackPool.clear();
     if (m_fpResult) {
         fclose(m_fpResult);
         m_fpResult = nullptr;

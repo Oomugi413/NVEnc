@@ -331,46 +331,32 @@ tstring encoder_help() {
     str += gen_cmd_help_common();
     str += _T("\n");
 
-    str += strsprintf(_T("\n")
-        _T("   --vpp-deinterlace <string>   set deinterlace mode / default: none\n")
-        _T("                                  none, bob, adaptive (normal)\n")
-        _T("                                  available only with avhw reader\n"));
-    str += print_list_options(_T("--vpp-gauss <int>"),         list_nppi_gauss,  0);
+    str += _T("\nVPP Options:\n");
+    tstring vppHelp = _T("\n  [deinterlace] Deinterlace\n   --vpp-deinterlace <string> Hardware decoder deinterlacing; requires avhw input. (default: none)\n");
+    vppHelp += rgy_cmd_help_values(list_deinterlace);
+    vppHelp += _T("\n  [denoise] Denoise\n   --vpp-gauss <string> Gaussian smoothing mask. (default: disabled)\n");
+    vppHelp += rgy_cmd_help_values(list_nppi_gauss);
     if (ENABLE_NVVFX) {
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-denoise [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable nvvfx webcam denoise filter.\n")
-            _T("    params\n")
-            _T("      strength=<int>        0 ... conservative (default)\n")
-            _T("                            1 ... aggressive \n"));
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-framegen [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable nvvfx video frame generation (VFG) filter.\n")
-            _T("     requires Ada GPUs (CC:8.9) or later.\n")
-            _T("    params\n")
-            _T("      mode=<string>         low, medium (default), high\n")
-            _T("      multiplier=<int>      2 - 8 (default = 2)\n")
-            _T("                            generates (multiplier - 1) frames\n")
-            _T("                            between each input frame pair.\n")
-            _T("      autoshotchange=<bool> enable automatic shot change detection (default = true).\n"));
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-model-dir <string> set directory which has nxxmfx models.\n"));
+        vppHelp += _T("\n  [denoise] Denoise\n   --vpp-nvvfx-denoise [<param1>=<value>][,<param2>=<value>][...]\n     NVIDIA VFX webcam denoising.\n    params\n");
+        vppHelp += _T("      strength=<float> Denoising strength; 0 is conservative and 1 is aggressive. (default: 0.0)\n");
+        vppHelp += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-nvvfx-framegen [<param1>=<value>][,<param2>=<value>][...]\n     NVIDIA VFX frame generation; requires Ada GPUs or later.\n    params\n");
+        vppHelp += _T("      mode=<string> Frame generation mode. (default: medium)\n");
+        vppHelp += rgy_cmd_help_values(list_vpp_nvvfx_framegen_mode);
+        vppHelp += _T("      multiplier=<int> Output frame-rate multiplier; generates multiplier minus one frames per pair. (default: 2)\n");
+        vppHelp += _T("      autoshotchange=<bool> Automatic shot-change detection. (default: true)\n");
+        vppHelp += _T("\n  [other] Other settings\n   --vpp-nvvfx-model-dir <path> Directory containing NVIDIA VFX models.\n");
     }
     if (ENABLE_NVSDKNGX) {
-        str += strsprintf(_T("\n")
-            _T("   --vpp-ngx-truehdr [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable ngx truehdr filter.\n")
-            _T("    params\n")
-            _T("      contrast=<int>     the difference between lights and darks (default %d, 0 - 200).\n")
-            _T("      saturation=<int>   color intensity (default %d, 0 - 200).\n")
-            _T("      middlegray=<int>   average brightness (default %d, 10 - 100).\n")
-            _T("      maxluminance=<int> peak brightness in nits (default %d, 400 - 2000).\n"),
+        vppHelp += strsprintf(_T("\n  [color] Color adjustment\n   --vpp-ngx-truehdr [<param1>=<value>][,<param2>=<value>][...]\n     Convert SDR to HDR with NVIDIA NGX.\n    params\n")
+            _T("      contrast=<int> Difference between dark and light areas. (default: %d)\n")
+            _T("      saturation=<int> Color intensity. (default: %d)\n")
+            _T("      middlegray=<int> Average brightness. (default: %d)\n")
+            _T("      maxluminance=<int> Peak brightness in nits. (default: %d)\n"),
             FILTER_DEFAULT_NGX_TRUEHDR_CONTRAST, FILTER_DEFAULT_NGX_TRUEHDR_SATURATION,
             FILTER_DEFAULT_NGX_TRUEHDR_MIDDLE_GRAY, FILTER_DEFAULT_NGX_TRUEHDR_MAX_LUMINANCE);
     }
-
-    str += _T("\n");
-    str += gen_cmd_help_vpp();
+    vppHelp += gen_cmd_help_vpp();
+    str += rgy_cmd_help_vpp_sections(vppHelp);
     str += _T("\n");
     str += strsprintf(_T("")
         _T("   --cuda-schedule <string>     set cuda schedule mode (default: sync).\n")
@@ -381,6 +367,8 @@ tstring encoder_help() {
         _T("       sync  : CPU will sleep when waiting GPU tasks, performance might\n")
         _T("                drop slightly, while CPU utilization will be lower,\n")
         _T("                especially on HW decode mode.\n")
+        _T("   --nvenc-thread <auto|0|1>    use a dedicated NVENC thread (default: auto).\n")
+        _T("                                  auto: off with --lowlatency, on otherwise.\n")
         _T("   --cuda-stream <int>          enable CUDA stream optimization (default: 1 = on).\n")
         _T("                                  Might improve performance, but could be unstable on some GPUs.\n")
         _T("   --cuda-mt <int>              enable multi-threaded CUDA control (default: 0 = off).\n")
@@ -1423,6 +1411,18 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
         }
         return 0;
     }
+    if (IS_OPTION("nvenc-thread")) {
+        i++;
+        if (0 == _tcsicmp(strInput[i], _T("auto"))) {
+            pParams->nvencThread = -1;
+        } else if (0 == _tcscmp(strInput[i], _T("0")) || 0 == _tcscmp(strInput[i], _T("1"))) {
+            pParams->nvencThread = strInput[i][0] - _T('0');
+        } else {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("nvenc-thread should be auto, 0, or 1."));
+            return 1;
+        }
+        return 0;
+    }
     if (IS_OPTION("cuda-mt")) {
         i++;
         int value = 0;
@@ -1840,6 +1840,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
     OPT_LST(_T("--cuda-schedule"), cudaSchedule, list_cuda_schedule);
     OPT_NUM(_T("--cuda-stream"), cudaStreamOpt);
     OPT_NUM(_T("--cuda-mt"), cudaMT);
+    OPT_NUM(_T("--nvenc-thread"), nvencThread);
     OPT_NUM(_T("--session-retry"), sessionRetry);
     OPT_NUM(_T("--disable-nvml"), disableNVML);
     OPT_BOOL(_T("--disable-dx11"), _T(""), disableDX11);

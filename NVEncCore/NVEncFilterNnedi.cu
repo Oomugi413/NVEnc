@@ -35,6 +35,13 @@
 #include <cmath>
 #include <fstream>
 
+bool nnediTensorAvailable();
+RGY_ERR nnediUploadTensorWeights(CUMemBuf *dst, const RGYFilterNnediTransformedWeights& weights);
+
+RGY_ERR launchNVEncNnediPredictorTensor(VppNnediQuality quality, RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
 RGY_ERR launchNVEncNnediPredictorU8Fast(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
     const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
     int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
@@ -427,7 +434,8 @@ __global__ void kernel_nnedi_prescreen_cubic_cuda(
     const int ybase = ty + blockIdx.y * NNEDI_TILE_ROWS;
 
     __shared__ float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
-    __shared__ int candidateCount[NNEDI_TILE_MASK_COUNT];
+    static_assert(NNEDI_TILE_GROUPS_X == 32 && NNEDI_TILE_ROWS <= 32);
+    __shared__ int candidateCount[NNEDI_TILE_ROWS];
 
     const float4 *weights4 = (const float4 *)weights;
     for (int i = tid; i < NNEDI_PRE_WEIGHT_FLOAT4_COUNT; i += NNEDI_TILE_MASK_COUNT) {
@@ -450,16 +458,15 @@ __global__ void kernel_nnedi_prescreen_cubic_cuda(
     const int bid = blockIdx.x + blockIdx.y * gridDim.x;
     candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uint8_t)mask;
 
-    candidateCount[tid] = num;
+    // 1行を1warpで集計し、行ごとの候補数だけを共有する。
+    int count = num;
+    for (int step = 16; step > 0; step >>= 1) count += __shfl_down_sync(0xffffffff, count, step);
+    if (tx == 0) candidateCount[ty] = count;
     __syncthreads();
-    for (int stride = NNEDI_TILE_MASK_COUNT >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            candidateCount[tid] += candidateCount[tid + stride];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        numblocks[bid] = candidateCount[0];
+    if (ty == 0) {
+        count = tx < NNEDI_TILE_ROWS ? candidateCount[tx] : 0;
+        for (int step = 16; step > 0; step >>= 1) count += __shfl_down_sync(0xffffffff, count, step);
+        if (tx == 0) numblocks[bid] = count;
     }
 
     if (num < 4 && valid) {
@@ -517,6 +524,7 @@ RGYNnediParam::RGYNnediParam() :
     nsize(VPP_NNEDI_NSIZE_16x6),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
+    precision(VPP_FP_PRECISION_AUTO),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),
@@ -531,6 +539,7 @@ bool RGYNnediParam::operator==(const RGYNnediParam& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+        && precision == x.precision
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -545,12 +554,13 @@ bool RGYNnediParam::operator!=(const RGYNnediParam& x) const {
 tstring RGYNnediParam::print() const {
     const auto nsizeIndex = (int)nsize;
     return strsprintf(
-        _T("nnedi: field %s, nsize %s, nns %d, quality %s\n")
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s\n")
         _T("                         prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         nnedi_nsize_name(nsizeIndex),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+        get_cx_desc(list_vpp_fp_prec, precision),
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,
@@ -575,7 +585,8 @@ NVEncFilterParamNnedi::NVEncFilterParamNnedi() :
     nnedi(),
     compute_capability(std::make_pair(0, 0)),
     hModule(NULL),
-    timebase() {
+    timebase(),
+    skipUnprocessedChromaCopy(false) {
 }
 
 NVEncFilterNnedi::NVEncFilterNnedi() :
@@ -796,7 +807,13 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
         m_pathThrough &= ~FILTER_PATHTHROUGH_TIMESTAMP;
     }
 
-    setFilterInfo(prm->nnedi.print());
+    const auto& nn = prm->nnedi;
+    m_useTensor = nn.precision != VPP_FP_PRECISION_FP32 && bitDepth == 8 && nnediTensorAvailable();
+    if (!m_useTensor && nn.precision == VPP_FP_PRECISION_FP16) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires SM75+ code and GPU, 8-bit input.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+    setFilterInfo(nn.print() + (m_useTensor ? _T(" [Tensor Core]") : _T(" [FP32]")));
 
     const int outputSlots = topology.frameMultiplier;
     err = AllocFrameBuf(prm->frameOut, outputSlots);
@@ -842,7 +859,8 @@ RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<R
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI predictor weights buffer.\n"));
         return err;
     }
-    err = cudaCheckNnedi(cudaMemcpy(m_predictorWeightBuf->ptr, m_transformedWeights.predictorFp32.data(), m_predictorWeightBuf->nSize, cudaMemcpyHostToDevice));
+    err = m_useTensor ? nnediUploadTensorWeights(m_predictorWeightBuf.get(), m_transformedWeights)
+        : cudaCheckNnedi(cudaMemcpy(m_predictorWeightBuf->ptr, m_transformedWeights.predictorFp32.data(), m_predictorWeightBuf->nSize, cudaMemcpyHostToDevice));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy NNEDI predictor weights buffer.\n"));
         return err;
@@ -1032,7 +1050,9 @@ RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFram
         const auto valueRange = nnediPlaneValueRange(prm->nnedi.clamp, pInputFrame->csp, (RGY_PLANE)iplane, RGY_CSP_BIT_DEPTH[pInputFrame->csp]);
 
         RGY_ERR err = RGY_ERR_INVALID_PARAM;
-        if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8) {
+        if (m_useTensor) {
+            err = launchNVEncNnediPredictorTensor(prm->nnedi.quality, dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+        } else if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8) {
             switch (prm->nnedi.quality) {
             case VPP_NNEDI_QUALITY_FAST:
                 err = launchNVEncNnediPredictorU16Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
@@ -1109,7 +1129,9 @@ RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameIn
             // 処理するplaneの残すフィールドはprepareFieldReferenceでコピーする。
             // 生成側は全画素が書かれるため、ここでは処理しないplaneだけを初期化する。
             for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
-                if (nnediPlaneEnabled(prm->nnedi, iplane)) {
+                // 内部アダプターで採用しないUVだけを省き、単独使用時は従来どおり保持する。
+                if (nnediPlaneEnabled(prm->nnedi, iplane)
+                    || (prm->skipUnprocessedChromaCopy && (iplane == (int)RGY_PLANE_U || iplane == (int)RGY_PLANE_V))) {
                     continue;
                 }
                 auto dstPlane = getPlane(&m_frameBuf[i]->frame, (RGY_PLANE)iplane);

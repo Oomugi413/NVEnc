@@ -8,8 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && 'prepare-release' || format('build-windows-{0}', github.ref) }}
@@ -27,7 +26,7 @@ jobs:
       tag: ${{ steps.rev.outputs.tag }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         ref: ${{ github.sha }}
         fetch-depth: 0
@@ -69,7 +68,7 @@ jobs:
 
     - name: Check release preconditions
       if: github.event_name == 'workflow_dispatch'
-      uses: actions/github-script@v7
+      uses: actions/github-script@v8
       env:
         RELEASE_SHA: ${{ steps.rev.outputs.release_sha }}
         TAG: ${{ steps.rev.outputs.tag }}
@@ -148,7 +147,7 @@ jobs:
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
           submodules: true
@@ -164,7 +163,7 @@ jobs:
 
       - name: Checkout dependencies
         run: |
-          curl -s -o ffmpeg_lgpl.7z -L https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20260812/ffmpeg_dlls_for_hwenc_20260812.7z
+          curl -s -o ffmpeg_lgpl.7z -L https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20261124/ffmpeg_dlls_for_hwenc_20261124.7z
           7z x -offmpeg_lgpl -y ffmpeg_lgpl.7z
           if "${{ matrix.arch }}" == "x64" curl -s -o NVEncNVOFFRUC_x64.7z -L https://github.com/rigaya/NVEnc/releases/download/7.42/NVEncNVOFFRUC_20240303_x64.7z
           if "${{ matrix.arch }}" == "x64" 7z x -oNVEncNVOFFRUCBin -y NVEncNVOFFRUC_x64.7z
@@ -172,13 +171,13 @@ jobs:
           if "${{ matrix.arch }}" == "x64" 7z x -oNVEncNVSDKNGXBin -y NVEncNVSDKNGX_x64.7z
           curl -s -o hwenc_headers_20260411.7z -L https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20250830/hwenc_headers_20260411.7z
           7z x -o.. -y hwenc_headers_20260411.7z
-          curl -s -o onnxruntime-win-x64-gpu-1.23.2.zip -L https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-gpu-1.23.2.zip
-          7z x -oonnxruntime -y onnxruntime-win-x64-gpu-1.23.2.zip
+          curl -s -f -o onnxruntime.1.23.2.nupkg -L https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg
+          7z x -tzip -oonnxruntime -y onnxruntime.1.23.2.nupkg build/native/include/*
           if "${{ matrix.arch }}" == "x64" curl -s -o libvship_nvidia_5_0.7z -L https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20250830/libvship_nvidia_5_0.7z
           if "${{ matrix.arch }}" == "x64" 7z x -olibvship_nvidia_5_0 -y libvship_nvidia_5_0.7z
 
       - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
         with:
           msbuild-architecture: ${{ matrix.arch }}
           
@@ -194,7 +193,7 @@ jobs:
           set VAPOURSYNTH_SDK=${{ github.workspace }}\..\vapoursynth
           set OPENCL_HEADERS=${{ github.workspace }}\..\openclheaders
           set VSHIP_DIR=${{ github.workspace }}\..\vship
-          set ONNXRUNTIME_DIR=${{ github.workspace }}\onnxruntime\onnxruntime-win-x64-gpu-1.23.2
+          set ONNXRUNTIME_DIR=${{ github.workspace }}\onnxruntime\build\native
           set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ matrix.cuda_ver_major }}.${{ matrix.cuda_ver_minor }}
           set CUDA_PATH_V11_8=%CUDA_PATH%
           msbuild NVEnc.sln /t:build /p:configuration=RelStatic /p:Platform=${{ matrix.platform }} -maxcpucount
@@ -206,10 +205,22 @@ jobs:
           set VAPOURSYNTH_SDK=${{ github.workspace }}\..\vapoursynth
           set OPENCL_HEADERS=${{ github.workspace }}\..\openclheaders
           set VSHIP_DIR=${{ github.workspace }}\..\vship
-          set ONNXRUNTIME_DIR=${{ github.workspace }}\onnxruntime\onnxruntime-win-x64-gpu-1.23.2
+          set ONNXRUNTIME_DIR=${{ github.workspace }}\onnxruntime\build\native
           set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ matrix.cuda_ver_major }}.${{ matrix.cuda_ver_minor }}
           set CUDA_PATH_V11_8=%CUDA_PATH%
           msbuild NVEnc.sln /t:build /p:configuration=Release /p:Platform=${{ matrix.platform }} -maxcpucount
+
+      # 本体と同じフォルダにあるエンコーダをビューワーが自動で見つけるので、CLI版のx64パッケージにexeを並べて入れる。
+      # AviUtl向けのパッケージは、x64パッケージを展開するときに-x!HWEncVppPreview.exeで除いている。
+      - name: Download HWEncVppPreview
+        if: matrix.platform == 'x64'
+        env:
+          # 同梱するビューワーの版。ビューワーを更新したらここを書き換える。
+          HWENCVPPPREVIEW_VERSION: "0.02"
+        run: |
+          curl -s -f -o HWEncVppPreview.zip -L https://github.com/rigaya/HWEncVppPreview/releases/download/%HWENCVPPPREVIEW_VERSION%/HWEncVppPreview_%HWENCVPPPREVIEW_VERSION%_win-x64.zip || exit /b 1
+          7z x -oHWEncVppPreviewBin -y HWEncVppPreview.zip || exit /b 1
+          if not exist HWEncVppPreviewBin\HWEncVppPreview.exe exit /b 1
 
       - name: Create Archieve
         id: archieve
@@ -223,6 +234,10 @@ jobs:
           if "${{ matrix.arch }}" == "x64" copy NVEncNVOFFRUCBin\*.dll NVEncC_Release
           if "${{ matrix.arch }}" == "x64" copy NVEncNVSDKNGXBin\*.dll NVEncC_Release
           if "${{ matrix.arch }}" == "x64" copy libvship_nvidia_5_0\*.dll NVEncC_Release
+          if "${{ matrix.platform }}" == "x64" (
+            copy HWEncVppPreviewBin\HWEncVppPreview.exe NVEncC_Release
+            if not exist NVEncC_Release\HWEncVppPreview.exe exit /b 1
+          )
           7z a -mx9 NVEncC_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z .\NVEncC_Release\*
 
       - name: Check dll
@@ -237,6 +252,13 @@ jobs:
           if "${{ matrix.platform }}" == "Win32" set NVENCC_EXE=NVEncC_Release\NVEncC.exe
           "%NVENCC_EXE%" --check-cmd-parse
 
+      - name: Check VPP help schema
+        shell: cmd
+        run: |
+          set NVENCC_EXE=NVEncC_Release\NVEncC64.exe
+          if "${{ matrix.platform }}" == "Win32" set NVENCC_EXE=NVEncC_Release\NVEncC.exe
+          "%NVENCC_EXE%" --check-cmd-parse help
+
       - name: Check Version
         if: github.event_name == 'workflow_dispatch'
         id: check_ver
@@ -249,14 +271,14 @@ jobs:
           7z h -scrc* NVEncC_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NVEncC_release_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}
           path: NVEncC_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
           retention-days: 30
 
       - name: Upload plugin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NVEnc_plugin_release_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}
           path: _build\${{ matrix.platform }}\Release\NVEnc.${{ matrix.outext }}
@@ -292,7 +314,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
           submodules: true
@@ -319,28 +341,28 @@ jobs:
           curl -o auo_setup.zip -L https://github.com/rigaya/auo_setup/releases/download/2.04/auo_setup_2.04_x64.zip
 
       - name: Download plugin Win32
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         if: matrix.platform == 'Win32'
         with:
           name: NVEnc_plugin_release_${{ needs.prepare.outputs.version_name }}_Win32
           path: plugin_win32
 
       - name: Download plugin x64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         if: matrix.platform == 'x64'
         with:
           name: NVEnc_plugin_release_${{ needs.prepare.outputs.version_name }}_x64
           path: plugin_x64
 
       - name: Download NVEncC Win32
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         if: matrix.platform == 'Win32'
         with:
           name: NVEncC_release_${{ needs.prepare.outputs.version_name }}_Win32
           path: .
 
       - name: Download NVEncC x64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: NVEncC_release_${{ needs.prepare.outputs.version_name }}_x64
           path: .
@@ -355,7 +377,7 @@ jobs:
           mkdir Aviutl_NVEnc_release\exe_files\NVEncC\x86
           mkdir Aviutl_NVEnc_release\exe_files\NVEncC\x64
           7z x -oAviutl_NVEnc_release\exe_files\NVEncC\x86\ NVEncC_${{ needs.prepare.outputs.version_name }}_Win32.7z
-          7z x -oAviutl_NVEnc_release\exe_files\NVEncC\x64\ NVEncC_${{ needs.prepare.outputs.version_name }}_x64.7z
+          7z x -oAviutl_NVEnc_release\exe_files\NVEncC\x64\ NVEncC_${{ needs.prepare.outputs.version_name }}_x64.7z -x!HWEncVppPreview.exe
           copy /y plugin_win32\NVEnc.auo Aviutl_NVEnc_release\plugins\
           copy /y NVEnc\NVEnc.ini Aviutl_NVEnc_release\plugins\
           copy /y NVEnc\NVEnc.en.ini Aviutl_NVEnc_release\plugins\
@@ -376,7 +398,7 @@ jobs:
           7z x -oAviutl_NVEnc_release\ auo_setup.zip
           mkdir Aviutl_NVEnc_release\Plugin\exe_files\NVEncC
           mkdir Aviutl_NVEnc_release\Plugin\exe_files\NVEncC\x64
-          7z x -oAviutl_NVEnc_release\Plugin\exe_files\NVEncC\x64\ NVEncC_${{ needs.prepare.outputs.version_name }}_x64.7z
+          7z x -oAviutl_NVEnc_release\Plugin\exe_files\NVEncC\x64\ NVEncC_${{ needs.prepare.outputs.version_name }}_x64.7z -x!HWEncVppPreview.exe
           copy /y plugin_x64\NVEnc.auo2 Aviutl_NVEnc_release\Plugin\
           copy /y NVEnc\NVEnc.ini Aviutl_NVEnc_release\Plugin\
           copy /y NVEnc\NVEnc.en.ini Aviutl_NVEnc_release\Plugin\
@@ -426,7 +448,7 @@ jobs:
           7z h -scrc* Aviutl2_NVEnc_${{ needs.prepare.outputs.version_name }}_install.exe
 
       - name: Upload artifact Win32
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.platform == 'Win32'
         with:
           name: Aviutl_NVEnc_${{ needs.prepare.outputs.version_name }}
@@ -434,7 +456,7 @@ jobs:
           retention-days: 30
 
       - name: Upload artifact x64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.platform == 'x64'
         with:
           name: Aviutl2_NVEnc_${{ needs.prepare.outputs.version_name }}_install
@@ -455,25 +477,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download NVEncC assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: NVEncC_release_${{ needs.prepare.outputs.version_name }}_*
           path: downloaded-assets
 
       - name: Download AviUtl asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Aviutl_NVEnc_${{ needs.prepare.outputs.version_name }}
           path: downloaded-assets/Aviutl
 
       - name: Download AviUtl2 asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Aviutl2_NVEnc_${{ needs.prepare.outputs.version_name }}_install
           path: downloaded-assets/Aviutl2
 
       - name: Download Linux assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: nvencc_*
           path: downloaded-assets

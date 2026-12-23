@@ -85,7 +85,7 @@ RGY_ERR launchNVEncDegrainMotionSearchSearchParallel(
     int pad, int motionCostScale, int lowSadWeightScale,
     int zeroCandidateCostScale, int frameAverageCandidateCostScale,
     int newCandidateCostScale, int searchParam,
-    int level, cudaStream_t stream);
+    int level, int searchEarlySadThreshold, cudaStream_t stream);
 RGY_ERR launchNVEncDegrainMotionSearchSpatialRefine(
     const uint8_t *sourcePlane, const uint8_t *referencePlane,
     const uint8_t *subpelPlanes, int subpelPlaneStride,
@@ -424,30 +424,18 @@ int degrainChromaScaleY(const RGY_CSP csp) {
 
 RGY_ERR degrainWaitEvents(cudaStream_t stream, const std::vector<RGYCudaEvent> &waitEvents) {
     for (const auto &waitEvent : waitEvents) {
-        if (waitEvent() != nullptr) {
-            auto err = err_to_rgy(cudaStreamWaitEvent(stream, waitEvent(), 0));
-            if (err != RGY_ERR_NONE) {
-                return err;
-            }
+        auto err = waitEvent.waitOnStream(stream);
+        if (err != RGY_ERR_NONE) {
+            return err;
         }
     }
     return RGY_ERR_NONE;
 }
 
 RGY_ERR degrainRecordEvent(cudaStream_t stream, RGYCudaEvent *event) {
-    if (!event) {
-        return RGY_ERR_NONE;
+    if (event) {
+        event->recordStream(stream);
     }
-    auto cudaEvent = std::shared_ptr<cudaEvent_t>(new cudaEvent_t(), cudaevent_deleter());
-    auto err = err_to_rgy(cudaEventCreateWithFlags(cudaEvent.get(), cudaEventDisableTiming));
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    err = err_to_rgy(cudaEventRecord(*cudaEvent, stream));
-    if (err != RGY_ERR_NONE) {
-        return err;
-    }
-    event->set(cudaEvent);
     return RGY_ERR_NONE;
 }
 
@@ -618,6 +606,7 @@ NVEncFilterDegrain::NVEncFilterDegrain() :
     m_degrainChroma(),
     m_degrainPel1(),
     m_degrainMotionSearchPrograms(),
+    m_analysisLumaCacheFrames(RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE),
     m_analysis(),
     m_directAnalyzeResultSet(),
     m_boundAnalyzeResult(),
@@ -626,6 +615,7 @@ NVEncFilterDegrain::NVEncFilterDegrain() :
     m_pendingSceneChange(),
     m_sideDataBufferPool(std::make_shared<RGYDegrainBufferPool>()),
     m_sceneChangeReadbackSAD(),
+    m_sceneChangeReadbackPool(),
     m_sceneChangeCounts(),
     m_sceneChangeDisableMask(),
     m_sceneChangeReadbackSADIndex(0),
@@ -818,31 +808,13 @@ static RGYDegrainLevel1LumaKey degrainOwnedAnalysisLumaKey(const RGYDegrainAnaly
     return {};
 }
 
-RGY_ERR NVEncFilterDegrain::allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize) {
-    bool reuse = (int)m_cacheFrames.size() == cacheSize;
-    for (const auto &frame : m_cacheFrames) {
-        if (!frame || cmpFrameInfoCspResolution(&frame->frame, &frameInfo)) {
-            reuse = false;
-            break;
-        }
-        for (int i = 0; i < RGY_CSP_PLANES[frame->frame.csp]; i++) {
-            if (frame->frame.ptr[i] == nullptr) {
-                reuse = false;
-                break;
-            }
-        }
-        if (!reuse) {
-            break;
-        }
-    }
-    if (reuse) {
+RGY_ERR NVEncFilterDegrain::allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize, bool zeroCopy) {
+    m_cacheFrames.clear();
+    m_cacheFrames.resize(cacheSize);
+    // 借用できる入力が多いRTGMC等では、コピーが必要な枠だけを実行時に確保する。
+    if (zeroCopy) {
         return RGY_ERR_NONE;
     }
-
-    for (auto &frame : m_cacheFrames) {
-        frame.reset();
-    }
-    m_cacheFrames.resize(cacheSize);
     for (auto &frame : m_cacheFrames) {
         frame = std::make_unique<CUFrameBuf>(frameInfo);
         if (!frame || frame->alloc() != RGY_ERR_NONE) {
@@ -963,7 +935,7 @@ const RGYFrameInfo *NVEncFilterDegrain::cacheFrame(int frame) const {
 }
 
 int NVEncFilterDegrain::analysisCacheIndex(int frame) const {
-    return frame % RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE;
+    return frame % m_analysisLumaCacheFrames;
 }
 
 bool NVEncFilterDegrain::useAnalysisLumaCache() const {
@@ -1030,8 +1002,8 @@ void NVEncFilterDegrain::logAnalysisSamples(const TCHAR *sourceName, const RGYFr
         return;
     }
 
-    if (analysisEvent()() != nullptr) {
-        cudaStreamWaitEvent(stream, analysisEvent()(), 0);
+    if (analysisEvent().valid()) {
+        analysisEvent().waitOnStream(stream);
     }
     std::vector<RGYDegrainMV> mvValues(layout.mvCount());
     std::vector<RGYDegrainSAD> sadValues(layout.sadCount());
@@ -1210,6 +1182,9 @@ RGY_ERR NVEncFilterDegrain::pushCacheFrame(const RGYFrameInfo *pInputFrame, cuda
         if (zeroCopyOwner) {
             // 解析lumaやNR出力がdataListをコピーしても、baseを長期pinしない。
             clearInputOwner(zeroCopyRef);
+            if (m_cacheFrames[index]) {
+                m_cacheFrames[index]->frame.dataList.clear();
+            }
             m_cacheFrameRefs[index] = zeroCopyRef;
             m_cacheFrameOwners[index] = zeroCopyOwner;
             err = degrainRecordEvent(stream, event);
@@ -1222,7 +1197,18 @@ RGY_ERR NVEncFilterDegrain::pushCacheFrame(const RGYFrameInfo *pInputFrame, cuda
     }
     m_cacheFrameRefs[index] = RGYFrameInfo();
     m_cacheFrameOwners[index].reset();
-    auto pCacheFrame = &m_cacheFrames[index]->frame;
+    auto& cache = m_cacheFrames[index];
+    if (!cache) {
+        auto frame = std::make_unique<CUFrameBuf>(*pInputFrame);
+        frame->releasePtr();
+        err = frame->alloc();
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain cache slot %d: %s.\n"), index, get_err_mes(err));
+            return err;
+        }
+        cache = std::move(frame);
+    }
+    auto pCacheFrame = &cache->frame;
     err = copyFrameAsync(pCacheFrame, pInputFrame, stream);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy input to degrain cache slot %d: %s.\n"),
@@ -1247,7 +1233,7 @@ RGY_ERR NVEncFilterDegrain::feedFrameOnly(const RGYFrameInfo *pInputFrame, cudaS
     if (!prm) {
         return RGY_ERR_INVALID_PARAM;
     }
-    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_cacheFrames[0]->frame.mem_type);
+    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, RGY_MEM_TYPE_GPU);
     if (memcpyKind != cudaMemcpyDeviceToDevice) {
         return RGY_ERR_UNSUPPORTED;
     }
@@ -1605,6 +1591,31 @@ RGY_ERR NVEncFilterDegrain::emitSourceFrame(const RGYFrameInfo *pCurrentFrame, R
 
     *pOutputFrameNum = 1;
     if (ppOutputFrames[0] == nullptr) {
+        std::shared_ptr<CUFrameBuf> cacheOwner;
+        for (const auto &owner : m_cacheFrameOwners) {
+            if (owner && owner->frame.ptr[0] == pCurrentFrame->ptr[0]
+                && !cmpFrameInfoCspResolution(&owner->frame, pCurrentFrame)
+                && RGY_CSP_BIT_DEPTH[owner->frame.csp] == RGY_CSP_BIT_DEPTH[pCurrentFrame->csp]) {
+                cacheOwner = owner;
+                break;
+            }
+        }
+        if (cacheOwner) {
+            // Analyzeモード等の無加工出力では、zero-copyキャッシュ所有バッファをそのまま返してコピーを省略する。
+            auto err = degrainWaitEvents(stream, wait_events);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            err = degrainRecordEvent(stream, event);
+            if (err != RGY_ERR_NONE) {
+                return err;
+            }
+            m_sourceOutputFrameOwner = std::move(cacheOwner);
+            m_sourceOutputFrameInfo = *pCurrentFrame;
+            ppOutputFrames[0] = &m_sourceOutputFrameInfo;
+            return RGY_ERR_NONE;
+        }
+        m_sourceOutputFrameOwner.reset();
         ppOutputFrames[0] = &m_frameBuf[0]->frame;
     }
 
@@ -1666,7 +1677,7 @@ RGY_ERR NVEncFilterDegrain::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr
         return sts;
     }
 
-    sts = allocCacheFrames(prm->frameIn, prm->inputCacheSize);
+    sts = allocCacheFrames(prm->frameIn, prm->inputCacheSize, prm->zeroCopyCache);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain cache: %s.\n"), get_err_mes(sts));
         return sts;
@@ -1756,7 +1767,7 @@ RGY_ERR NVEncFilterDegrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
             m_bInterlacedWarn = true;
         }
 
-        const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_cacheFrames[0]->frame.mem_type);
+        const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, RGY_MEM_TYPE_GPU);
         if (memcpyKind != cudaMemcpyDeviceToDevice) {
             AddMessage(RGY_LOG_ERROR, _T("only supported on device memory.\n"));
             return RGY_ERR_UNSUPPORTED;
@@ -1842,6 +1853,13 @@ void NVEncFilterDegrain::resetTemporalState() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
+    for (auto& frame : m_cacheFrames) {
+        if (frame) {
+            frame->frame.dataList.clear();
+        }
+    }
     // input/output counters
     m_inputCount = 0;
     m_drainCount = 0;
@@ -1866,6 +1884,7 @@ void NVEncFilterDegrain::close() {
         sad.clear();
         sad.shrink_to_fit();
     }
+    m_sceneChangeReadbackPool.clear();
     m_sceneChangeCounts.reset();
     m_sceneChangeDisableMask.reset();
     m_sceneChangeReadbackSADIndex = 0;
@@ -1887,6 +1906,8 @@ void NVEncFilterDegrain::close() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    m_sourceOutputFrameOwner.reset();
+    m_sourceOutputFrameInfo = RGYFrameInfo();
     for (auto &luma : m_analysis.analysisLuma) {
         luma.reset();
     }
@@ -1960,8 +1981,8 @@ RGY_ERR NVEncFilterDegrain::emitDebugFrame(const RGYFilterDegrainFrameSet &frame
         return RGY_ERR_UNSUPPORTED;
     }
 
-    if (analysisEvent()() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, analysisEvent()(), 0));
+    if (analysisEvent().valid()) {
+        auto err = analysisEvent().waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain analysis event for debug output: %s.\n"), get_err_mes(err));
             return err;
@@ -2043,8 +2064,8 @@ RGY_ERR NVEncFilterDegrain::emitCompensateFrame(const RGYFilterDegrainFrameSet &
         ppOutputFrames[0] = &m_frameBuf[0]->frame;
     }
 
-    if (analysisEvent()() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, analysisEvent()(), 0));
+    if (analysisEvent().valid()) {
+        auto err = analysisEvent().waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             return err;
         }
@@ -2228,8 +2249,8 @@ RGY_ERR NVEncFilterDegrain::emitDegrainFrame(const RGYFilterDegrainFrameSet &fra
         return RGY_ERR_INVALID_CALL;
     }
 
-    if (analysisEvent()() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, analysisEvent()(), 0));
+    if (analysisEvent().valid()) {
+        auto err = analysisEvent().waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             return err;
         }
@@ -2517,8 +2538,8 @@ RGY_ERR NVEncFilterDegrain::createAnalysisSideDataSnapshot(const RGYFrameInfo *f
         return err;
     }
 
-    if (m_analysis.event() != nullptr) {
-        err = err_to_rgy(cudaStreamWaitEvent(stream, m_analysis.event(), 0));
+    if (m_analysis.event.valid()) {
+        err = m_analysis.event.waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain analysis event for side data: %s.\n"), get_err_mes(err));
             return err;
@@ -2592,8 +2613,8 @@ RGY_ERR NVEncFilterDegrain::attachAnalysisData(const RGYFrameInfo *sourceFrame, 
         return RGY_ERR_INVALID_PARAM;
     }
 
-    if (frameCopyEvent() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, frameCopyEvent(), 0));
+    if (frameCopyEvent.valid()) {
+        auto err = frameCopyEvent.waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain frame copy event for side data: %s.\n"), get_err_mes(err));
             return err;
@@ -2614,7 +2635,7 @@ RGY_ERR NVEncFilterDegrain::attachAnalysisData(const RGYFrameInfo *sourceFrame, 
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
+RGY_ERR NVEncFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, int currentFrame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
     const int requiredDelta = std::min(RGY_DEGRAIN_MAX_DELTA, std::max(1, m_analysis.layout.temporalDirections / 2));
     m_lastAnalysisUsedSearchLuma = false;
     m_lastAnalysisIncludedChroma = false;
@@ -2709,12 +2730,12 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisState(const RGYFilterDegrainFrameSet 
     std::vector<RGYCudaEvent> analysisWaitEvents = wait_events;
     if (useAnalysisLumaCache()) {
         for (const auto &analysisLumaEvent : m_analysis.analysisLumaEvents) {
-            if (analysisLumaEvent() != nullptr) {
+            if (analysisLumaEvent.valid()) {
                 analysisWaitEvents.push_back(analysisLumaEvent);
             }
         }
     }
-    const auto motionSearchErr = prepareAnalysisStateMotionSearch(planeCur, refPlanes, stream, analysisWaitEvents);
+    const auto motionSearchErr = prepareAnalysisStateMotionSearch(currentFrame, planeCur, refPlanes, stream, analysisWaitEvents);
     if (motionSearchErr != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("degrain motion search analysis failed: %s.\n"), get_err_mes(motionSearchErr));
         return motionSearchErr;
@@ -2758,10 +2779,10 @@ RGY_ERR NVEncFilterDegrain::prepareFallbackAnalysisState(const RGYFilterDegrainP
         }
         analysisFrames = resolveAnalysisFrameSet(currentFrame);
     }
-    return prepareAnalysisState(analysisFrames, stream, wait_events);
+    return prepareAnalysisState(analysisFrames, currentFrame, stream, wait_events);
 }
 
-RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
+RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(int currentFrame, const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
     cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events) {
     auto prm = std::dynamic_pointer_cast<NVEncFilterParamDegrain>(m_param);
     if (!prm) {
@@ -2886,18 +2907,27 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
     std::array<CUMemBuf*, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> level1Planes = {};
     std::array<RGYDegrainLevel1LumaKey, RGY_DEGRAIN_MAX_LEVEL1_LUMA_FRAMES> requestedKeys = {};
     bool useLevel1Cache = refs == 2 && prm->degrain.pel == 1
-        && useAnalysisLumaCache() && !m_lastAnalysisUsedSearchLuma;
+        && useAnalysisLumaCache();
     // 異streamへ移る呼出側は従来どおり前streamのreader完了を保証する。異streamのhitは使わない。
     if (m_analysis.lumaLevel1CacheStreamValid && m_analysis.lumaLevel1CacheStream != stream) {
         m_analysis.invalidateLevel1LumaCache();
     }
     for (int i = 0; i < level1FrameCount; i++) {
-        requestedKeys[i] = degrainOwnedAnalysisLumaKey(m_analysis, level0Planes[i]);
+        if (useLevel1Cache && m_lastAnalysisUsedSearchLuma) {
+            // 添付探索Yは入力キャッシュの保持中は不変。再利用されるGPUアドレスや入力IDではなく、
+            // resolveFrameSetと同じ内部連番で識別し、内部生成Yとはスロット番号を分ける。
+            const int delta = i == 0 ? 0 : (i == 1 + rgy_degrain_ref_index(1, false) ? 1 : -1);
+            const int ref = currentFrame + delta;
+            const int frame = (ref >= 0 && ref < m_inputCount) ? ref : currentFrame;
+            requestedKeys[i] = { (int)m_analysis.analysisLuma.size() + cacheIndex(frame), (uint64_t)frame + 1, m_analysis.lumaLevel1Epoch };
+        } else {
+            requestedKeys[i] = degrainOwnedAnalysisLumaKey(m_analysis, level0Planes[i]);
+        }
         useLevel1Cache = useLevel1Cache && requestedKeys[i].valid();
         level1Planes[i] = m_analysis.lumaLevel1[i].get();
     }
     if (!useLevel1Cache) {
-        // 外部探索Y・生Y・別設定のscratch上書きで、以前の半解像度keyを残さない。
+        // 生Y・別設定のscratch上書きで、以前の半解像度keyを残さない。
         m_analysis.invalidateLevel1LumaCache();
     } else {
         m_analysis.lumaLevel1CacheStream = stream;
@@ -2911,7 +2941,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
         for (int i = 0; i < level1FrameCount; i++) {
             for (int slot = 0; slot < level1FrameCount; slot++) {
                 const auto& entry = m_analysis.lumaLevel1Cache[slot];
-                if (entry.key.valid() && entry.key == requestedKeys[i] && entry.ready() != nullptr) {
+                if (entry.key.valid() && entry.key == requestedKeys[i] && entry.ready.valid()) {
                     roleSlots[i] = slot;
                     pinned[slot] = true;
                     level1Planes[i] = m_analysis.lumaLevel1[slot].get();
@@ -3095,7 +3125,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
         }
 
         std::vector<RGYCudaEvent> seedLevel1Wait = { initLevel1Event };
-        if (previousEvent() != nullptr) {
+        if (previousEvent.valid()) {
             seedLevel1Wait.push_back(previousEvent);
         }
         RGYCudaEvent seedLevel1Event;
@@ -3151,6 +3181,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
                 motionSearchConfigLevel1.newCandidateCostScale,
                 motionSearchConfigLevel1.searchParam,
                 motionSearchConfigLevel1.level,
+                motionSearchConfigLevel1.searchEarlySadThreshold,
                 stream);
         }
         if (err != RGY_ERR_NONE) {
@@ -3332,6 +3363,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
                 motionSearchConfig.newCandidateCostScale,
                 motionSearchConfig.searchParam,
                 motionSearchConfig.level,
+                motionSearchConfig.searchEarlySadThreshold,
                 stream);
         }
         if (err != RGY_ERR_NONE) {
@@ -3440,7 +3472,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
         previousEvent = exportLevel0Event;
     }
 
-    if (previousEvent() == nullptr) {
+    if (!previousEvent.valid()) {
         return RGY_ERR_UNSUPPORTED;
     }
     m_analysis.event = previousEvent;
@@ -3466,7 +3498,7 @@ RGY_ERR NVEncFilterDegrain::prepareAnalysisStateMotionSearch(const RGYFrameInfo 
 RGY_ERR NVEncFilterDegrain::runAnalyzeMode(const RGYFilterDegrainProcessFrameSet &frames, const int currentFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
     cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event) {
     clearFrameAnalysisData();
-    auto err = prepareAnalysisState(frames.analysis, stream, wait_events);
+    auto err = prepareAnalysisState(frames.analysis, currentFrame, stream, wait_events);
     if (err != RGY_ERR_NONE) {
         return err;
     }
@@ -3678,6 +3710,21 @@ RGY_ERR NVEncFilterDegrain::submitSceneChangeReadback(const std::shared_ptr<NVEn
     }
 
     const auto countBytes = sizeof(uint32_t) * RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS;
+    // pendingが保持している読み戻し先は再利用せず、完了したバッファだけを使い回す。
+    const auto hostIt = std::find_if(m_sceneChangeReadbackPool.begin(), m_sceneChangeReadbackPool.end(),
+        [](const std::shared_ptr<uint32_t>& buf) { return buf.use_count() == 1; });
+    if (hostIt != m_sceneChangeReadbackPool.end()) {
+        pending->readbackHost = *hostIt;
+    } else {
+        uint32_t *host = nullptr;
+        const auto allocErr = err_to_rgy(cudaMallocHost(reinterpret_cast<void **>(&host), countBytes + sizeof(uint32_t)));
+        if (allocErr != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("degrainのシーンチェンジ読み戻し用ホストメモリを確保できません: %s.\n"), get_err_mes(allocErr));
+            return allocErr;
+        }
+        pending->readbackHost = std::shared_ptr<uint32_t>(host, cudahost_deleter());
+        m_sceneChangeReadbackPool.push_back(pending->readbackHost);
+    }
     if (!m_sceneChangeCounts || m_sceneChangeCounts->nSize != countBytes) {
         m_sceneChangeCounts = std::make_unique<CUMemBuf>(countBytes);
         auto err = m_sceneChangeCounts->alloc();
@@ -3694,8 +3741,8 @@ RGY_ERR NVEncFilterDegrain::submitSceneChangeReadback(const std::shared_ptr<NVEn
             return err;
         }
     }
-    if (analysisEvent()() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, analysisEvent()(), 0));
+    if (analysisEvent().valid()) {
+        auto err = analysisEvent().waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain analysis event for scene change detection: %s.\n"), get_err_mes(err));
             return err;
@@ -3707,21 +3754,23 @@ RGY_ERR NVEncFilterDegrain::submitSceneChangeReadback(const std::shared_ptr<NVEn
         AddMessage(RGY_LOG_ERROR, _T("failed to build degrain scene change mask: %s.\n"), get_err_mes(err));
         return err;
     }
-    err = err_to_rgy(cudaMemcpyAsync(pending->sceneChangeBlockCounts.data(), m_sceneChangeCounts->ptr,
+    err = err_to_rgy(cudaMemcpyAsync(pending->readbackHost.get(), m_sceneChangeCounts->ptr,
         sizeof(uint32_t) * pending->sceneChangeBlockCounts.size(), cudaMemcpyDeviceToHost, stream));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy degrain scene change counts: %s.\n"), get_err_mes(err));
         return err;
     }
-    err = err_to_rgy(cudaMemcpyAsync(&pending->disableMask, m_sceneChangeDisableMask->ptr,
+    err = err_to_rgy(cudaMemcpyAsync(pending->readbackHost.get() + RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS, m_sceneChangeDisableMask->ptr,
         sizeof(pending->disableMask), cudaMemcpyDeviceToHost, stream));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy degrain scene change mask: %s.\n"), get_err_mes(err));
+        cudaStreamSynchronize(stream);
         return err;
     }
-    err = degrainRecordEvent(stream, &pending->mapEvent);
+    err = pending->mapEvent.recordSync(stream);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to record degrain scene change readback event: %s.\n"), get_err_mes(err));
+        cudaStreamSynchronize(stream);
         return err;
     }
     pending->mapSubmitted = true;
@@ -3761,6 +3810,10 @@ RGY_ERR NVEncFilterDegrain::resolveSceneChangeReadback(PendingSceneChange &pendi
             return err;
         }
     }
+    // event完了後にだけpinnedメモリを読み、既存の判定用データへ反映する。
+    std::copy_n(pending.readbackHost.get(), pending.sceneChangeBlockCounts.size(), pending.sceneChangeBlockCounts.begin());
+    pending.disableMask = pending.readbackHost.get()[RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS];
+    pending.readbackHost.reset();
     std::array<size_t, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> sceneChangeBlockCounts = {};
     for (int refDirection = 0; refDirection < RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS; refDirection++) {
         sceneChangeBlockCounts[refDirection] = pending.sceneChangeBlockCounts[refDirection];
@@ -4011,8 +4064,15 @@ RGY_ERR NVEncFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<NVEncFilt
         m_analysis.analysisLumaPitch = m_analysis.analysisLumaWidth * pixelBytes;
         m_analysis.analysisLumaBytes = (size_t)m_analysis.analysisLumaPitch * (size_t)m_analysis.analysisLumaHeight;
         const auto analysisCsp = degrainAnalysisLumaCsp(prm->frameOut);
+        // 平滑化済み輝度の最新画像は解析中心+delta。参照する最古の画像は中心-delta。
+        m_analysisLumaCacheFrames = prm->compactAnalysisLuma ? 2 * prm->degrain.delta + 1 : RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE;
         for (int i = 0; i < (int)m_analysis.analysisLuma.size(); i++) {
             auto &luma = m_analysis.analysisLuma[i];
+            if (i >= m_analysisLumaCacheFrames) {
+                luma.reset();
+                m_analysis.analysisLumaFrame[i] = {};
+                continue;
+            }
             if (!luma || luma->nSize != m_analysis.analysisLumaBytes) {
                 luma = std::make_unique<CUMemBuf>(m_analysis.analysisLumaBytes, "degrain analysis luma");
                 err = luma->alloc();
@@ -4213,14 +4273,28 @@ RGY_ERR NVEncFilterDegrain::ensureAnalysisLumaGenerated(int targetFrame, cudaStr
     }
 
     const int firstFrame = m_analysis.analysisLumaGeneratedUntil + 1;
+    const int delta = requestedDelta();
+    const auto needsInternalLuma = [&](int frame) {
+        // このYを参照し得る全ての中心フレームに探索Yが添付済みなら、内部生成Yは使われない。
+        // 未入力の未来や保持範囲外のフレームがあるときは従来通り生成する。
+        if (frame + delta >= m_inputCount || std::max(0, frame - delta) < m_inputCount - (int)m_cacheFrames.size()) return true;
+        for (int i = std::max(0, frame - delta); i <= frame + delta; i++) {
+            if (!degrainGetAttachedSearchLuma(cacheFrame(i))) return true;
+        }
+        return false;
+    };
     auto chainedWaitEvents = wait_events;
     for (int frame = firstFrame; frame <= clampedTargetFrame; frame++) {
+        if (!needsInternalLuma(frame)) {
+            m_analysis.analysisLumaGeneratedUntil = frame;
+            continue;
+        }
         const auto err = generateAnalysisLumaFrame(frame, stream, chainedWaitEvents);
         if (err != RGY_ERR_NONE) {
             return err;
         }
         chainedWaitEvents.clear();
-        if (m_analysis.analysisLumaEvent() != nullptr) {
+        if (m_analysis.analysisLumaEvent.valid()) {
             chainedWaitEvents.push_back(m_analysis.analysisLumaEvent);
         }
     }
@@ -4260,8 +4334,8 @@ void NVEncFilterDegrain::logApplyTrace(const std::shared_ptr<NVEncFilterParamDeg
         return;
     }
 
-    if (analysisEvent()() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, analysisEvent()(), 0));
+    if (analysisEvent().valid()) {
+        auto err = analysisEvent().waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_WARN, _T("degrain apply trace failed to wait analysis event: %s.\n"), get_err_mes(err));
             return;
@@ -4436,8 +4510,8 @@ bool NVEncFilterDegrain::bindAnalyzeResult(const RGYDegrainAnalyzeResult &result
         AddMessage(RGY_LOG_ERROR, _T("degrain %s MV/SAD compact workspace is not ready.\n"), sourceName);
         return false;
     }
-    if (result.event() != nullptr) {
-        auto err = err_to_rgy(cudaStreamWaitEvent(stream, result.event(), 0));
+    if (result.event.valid()) {
+        auto err = result.event.waitOnStream(stream);
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("failed to wait degrain %s MV/SAD compact copy dependency: %s.\n"), sourceName, get_err_mes(err));
             return false;
@@ -4543,7 +4617,7 @@ RGYDegrainRefDisableArray NVEncFilterDegrain::analysisAvailabilityDisableRefs(co
 RGYDegrainAnalyzeResult NVEncFilterDegrain::analyzeResult() const {
     auto prm = std::dynamic_pointer_cast<NVEncFilterParamDegrain>(m_param);
     RGYDegrainAnalyzeResult result;
-    if (!prm || !modeRequiresAnalysis(prm->degrain.mode) || !m_analysis.mv || !m_analysis.sad || m_analysis.event() == nullptr) {
+    if (!prm || !modeRequiresAnalysis(prm->degrain.mode) || !m_analysis.mv || !m_analysis.sad || !m_analysis.event.valid()) {
         return result;
     }
     result.flags = degrainAnalyzeFlags(prm, useAnalysisLumaCache() || m_lastAnalysisUsedSearchLuma, m_lastAnalysisIncludedChroma);

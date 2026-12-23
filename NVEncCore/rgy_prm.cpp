@@ -138,11 +138,13 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_CHROMASHIFT,          _T("chromashift")),
     std::make_pair(VppType::CL_DEBLOCK,              _T("deblock")),
     std::make_pair(VppType::CL_DEFLICKER,            _T("deflicker")),
+    std::make_pair(VppType::CL_AUTOLEVELS,           _T("autolevels")),
     std::make_pair(VppType::CL_STAB,                  _T("stab")),
     std::make_pair(VppType::CL_COLORFIX,             _T("colorfix")),
     std::make_pair(VppType::CL_DEHALO,               _T("dehalo")),
     std::make_pair(VppType::CL_FINEDEHALO,           _T("finedehalo")),
     std::make_pair(VppType::CL_HQDERING,             _T("hqdering")),
+    std::make_pair(VppType::CL_MOSQUITONR,           _T("mosquitonr")),
     std::make_pair(VppType::CL_GUIDEDFILTER,         _T("guidedfilter")),
     std::make_pair(VppType::CL_CLAHE,                _T("clahe")),
     std::make_pair(VppType::CL_DEHAZE,               _T("dehaze")),
@@ -158,7 +160,8 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_DEBAND,               _T("deband")),
     std::make_pair(VppType::CL_LIBPLACEBO_DEBAND,    _T("libplacebo-deband")),
     std::make_pair(VppType::CL_FRUC,                 _T("fruc")),
-    std::make_pair(VppType::CL_PAD,                  _T("pad"))
+    std::make_pair(VppType::CL_PAD,                  _T("pad")),
+    std::make_pair(VppType::CL_HDR10PLUS_GEN,        _T("hdr10plus-gen"))
 );
 MAP_PAIR_0_1(vppfilter, type, VppType, str, tstring, VPPTYPE_TO_STR, VppType::VPP_NONE, _T("none"));
 
@@ -1269,6 +1272,7 @@ VppNnedi::VppNnedi() :
     nsize(VPP_NNEDI_NSIZE_32x4),
     nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
+    precision(VPP_FP_PRECISION_AUTO),
     prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
     doubleHeight(false),
@@ -1283,6 +1287,7 @@ bool VppNnedi::operator==(const VppNnedi& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
+        && precision == x.precision
         && prescreen == x.prescreen
         && errortype == x.errortype
         && clamp == x.clamp
@@ -1295,11 +1300,12 @@ bool VppNnedi::operator!=(const VppNnedi& x) const {
 
 tstring VppNnedi::print() const {
     return strsprintf(
-        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
         get_cx_desc(list_vpp_nnedi_nsize, nsize),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
+        get_cx_desc(list_vpp_fp_prec, precision),
         prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
         clamp,
@@ -3169,6 +3175,72 @@ tstring VppDeflicker::print() const {
         chroma ? _T("true") : _T("false"));
 }
 
+VppAutoLevels::VppAutoLevels() :
+    enable(false),
+    autolevel(FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL),
+    autogamma(FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA),
+    gamma(FILTER_DEFAULT_AUTOLEVELS_GAMMA),
+    midpoint(FILTER_DEFAULT_AUTOLEVELS_MIDPOINT),
+    gammax(FILTER_DEFAULT_AUTOLEVELS_GAMMAX),
+    gammin(FILTER_DEFAULT_AUTOLEVELS_GAMMIN),
+    radius(FILTER_DEFAULT_AUTOLEVELS_RADIUS),
+    scene_thresh(FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH),
+    sc2_thresh(FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH),
+    sc2_perc(FILTER_DEFAULT_AUTOLEVELS_SC2_PERC),
+    ignore_low(FILTER_DEFAULT_AUTOLEVELS_IGNORE),
+    ignore_high(FILTER_DEFAULT_AUTOLEVELS_IGNORE),
+    border(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_l(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_r(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_t(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_b(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    min_range(FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE),
+    input_low(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    input_high(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    output_low(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    output_high(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO) {
+}
+
+bool VppAutoLevels::operator==(const VppAutoLevels &x) const {
+    return enable == x.enable
+        && autolevel == x.autolevel
+        && autogamma == x.autogamma
+        && gamma == x.gamma
+        && midpoint == x.midpoint
+        && gammax == x.gammax
+        && gammin == x.gammin
+        && radius == x.radius
+        && scene_thresh == x.scene_thresh
+        && sc2_thresh == x.sc2_thresh
+        && sc2_perc == x.sc2_perc
+        && ignore_low == x.ignore_low
+        && ignore_high == x.ignore_high
+        && border == x.border
+        && border_l == x.border_l
+        && border_r == x.border_r
+        && border_t == x.border_t
+        && border_b == x.border_b
+        && min_range == x.min_range
+        && input_low == x.input_low
+        && input_high == x.input_high
+        && output_low == x.output_low
+        && output_high == x.output_high;
+}
+bool VppAutoLevels::operator!=(const VppAutoLevels &x) const {
+    return !(*this == x);
+}
+
+tstring VppAutoLevels::print() const {
+    return strsprintf(_T("autolevels: autolevel %s, autogamma %s, gamma %.4g, midpoint %.4g, gammin %.4g, gammax %.4g, radius %d"
+        ", scene_thresh %d, sc2_thresh %d, sc2_perc %.4g, ignore_low %.4g, ignore_high %.4g"
+        ", border %d/%d/%d/%d, min_range %d, input %d/%d, output %d/%d"),
+        autolevel ? _T("true") : _T("false"), autogamma ? _T("true") : _T("false"),
+        gamma, midpoint, gammin < 0.0 ? 1.0 / gammax : gammin, gammax, radius,
+        scene_thresh, sc2_thresh, sc2_perc, ignore_low, ignore_high,
+        std::max(border, border_l), std::max(border, border_r), std::max(border, border_t), std::max(border, border_b),
+        min_range, input_low, input_high, output_low, output_high);
+}
+
 VppStab::VppStab() :
     enable(false),
     strength(FILTER_DEFAULT_STAB_STRENGTH),
@@ -3500,6 +3572,37 @@ bool VppClahe::operator!=(const VppClahe& x) const {
 
 tstring VppClahe::print() const {
     return strsprintf(_T("clahe: tiles %dx%d, slope %.2f"), tiles_x, tiles_y, slope);
+}
+
+VppMosquitoNR::VppMosquitoNR() :
+    enable(false),
+    strength(FILTER_DEFAULT_MOSQUITONR_STRENGTH),
+    restore(FILTER_DEFAULT_MOSQUITONR_RESTORE),
+    radius(FILTER_DEFAULT_MOSQUITONR_RADIUS),
+    chroma(false) {
+}
+
+bool VppMosquitoNR::operator==(const VppMosquitoNR& x) const {
+    return enable == x.enable
+        && strength == x.strength
+        && restore == x.restore
+        && radius == x.radius
+        && chroma == x.chroma;
+}
+
+bool VppMosquitoNR::operator!=(const VppMosquitoNR& x) const {
+    return !(*this == x);
+}
+
+bool VppMosquitoNR::valid() const {
+    return 0 <= strength && strength <= FILTER_MOSQUITONR_STRENGTH_MAX
+        && 0 <= restore && restore <= FILTER_MOSQUITONR_RESTORE_MAX
+        && FILTER_MOSQUITONR_RADIUS_MIN <= radius && radius <= FILTER_MOSQUITONR_RADIUS_MAX;
+}
+
+tstring VppMosquitoNR::print() const {
+    return strsprintf(_T("mosquitonr: strength %d, restore %d, radius %d, chroma %s"),
+        strength, restore, radius, chroma ? _T("on") : _T("off"));
 }
 
 VppDehaze::VppDehaze() :
@@ -4164,11 +4267,13 @@ RGYParamVpp::RGYParamVpp() :
     chromashift(),
     deblock(),
     deflicker(),
+    autolevels(),
     stab(),
     colorfix(),
     dehalo(),
     finedehalo(),
     dering(),
+    mosquitonr(),
     edgelevel(),
     msharpen(),
     warpsharp(),
@@ -4249,12 +4354,14 @@ bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
         && chromashift == x.chromashift
         && deblock == x.deblock
         && deflicker == x.deflicker
+        && autolevels == x.autolevels
         && stab == x.stab
         && colorfix == x.colorfix
         && libplacebo_shader == x.libplacebo_shader
         && dehalo == x.dehalo
         && finedehalo == x.finedehalo
         && dering == x.dering
+        && mosquitonr == x.mosquitonr
         && guidedfilter == x.guidedfilter
         && clahe == x.clahe
         && dehaze == x.dehaze
@@ -4542,6 +4649,7 @@ RGYParamCommon::RGYParamCommon() :
     atcSei(RGY_TRANSFER_UNKNOWN),
     hdr10plusMetadataCopy(false),
     dynamicHdr10plusJson(),
+    hdr10plusGen(false),
     doviRpuMetadataCopy(false),
     doviRpuFile(),
     doviRpuParams(),
@@ -4550,9 +4658,10 @@ RGYParamCommon::RGYParamCommon() :
     videoCodecTag(),
     avcodec_videnc_prms(),
     videoMetadata(),
+    videoDispRotation(),
     formatMetadata(),
     seekRatio(0.0f),
-    seekSec(0.0f),               //指定された秒数分先頭を飛ばす
+    seekSec(0.0),                //指定された秒数分先頭を飛ばす
     seekToSec(0.0f),
     nSubtitleSelectCount(0),
     ppSubtitleSelectList(nullptr),

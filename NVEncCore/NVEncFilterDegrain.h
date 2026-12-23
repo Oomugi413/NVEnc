@@ -56,12 +56,13 @@ public:
     VppDegrain degrain;
     bool attachAnalysisData;
     bool zeroCopyCache;
+    bool compactAnalysisLuma;
     // 有限窓の内部呼出しは中央画像を直ちに返すため、SC判定の追加出力遅延を無効にする。
     bool deferSceneChange;
     // 内部呼出側が必要な時間窓に絞る場合のみ指定する。通常のストリームは16枚。
     int inputCacheSize;
 
-    NVEncFilterParamDegrain() : degrain(), attachAnalysisData(true), zeroCopyCache(false), deferSceneChange(true), inputCacheSize(16) {};
+    NVEncFilterParamDegrain() : degrain(), attachAnalysisData(true), zeroCopyCache(false), compactAnalysisLuma(false), deferSceneChange(true), inputCacheSize(16) {};
     virtual ~NVEncFilterParamDegrain() {};
     virtual tstring print() const override {
         auto str = degrain.print();
@@ -106,7 +107,7 @@ public:
 protected:
 
     RGY_ERR checkParam(const std::shared_ptr<NVEncFilterParamDegrain> &prm);
-    RGY_ERR allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize);
+    RGY_ERR allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize, bool zeroCopy);
     RGY_ERR pushCacheFrame(const RGYFrameInfo *pInputFrame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events, RGYCudaEvent *event = nullptr);
     const RGYFrameInfo *cacheFrame(int frame) const;
     RGY_ERR emitSourceFrame(const RGYFrameInfo *pCurrentFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
@@ -129,9 +130,9 @@ protected:
         std::shared_ptr<RGYFrameDataDegrain> &frameDataOut);
     RGY_ERR snapshotFallbackAnalysisData(const RGYFilterDegrainProcessFrameSet &frames, const int currentFrame, cudaStream_t stream);
     void bindSnapshotAnalysisData(const std::shared_ptr<RGYFrameDataDegrain> &frameData, const RGYFrameInfo *frame, cudaStream_t stream);
-    RGY_ERR prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
+    RGY_ERR prepareAnalysisState(const RGYFilterDegrainFrameSet &frames, int currentFrame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
     RGY_ERR prepareFallbackAnalysisState(const RGYFilterDegrainProcessFrameSet &frames, int currentFrame, cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
-    RGY_ERR prepareAnalysisStateMotionSearch(const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
+    RGY_ERR prepareAnalysisStateMotionSearch(int currentFrame, const RGYFrameInfo &planeCur, const std::array<RGYFrameInfo, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> &refPlanes,
         cudaStream_t stream, const std::vector<RGYCudaEvent> &wait_events);
     RGY_ERR runSourceMode(const RGYFilterDegrainFrameSet &frames, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum,
         cudaStream_t stream, RGYCudaEvent *event);
@@ -160,6 +161,7 @@ protected:
         uint32_t scaledThSCD1;
         uint64_t scaledThSCD2;
         uint32_t disableMask;
+        std::shared_ptr<uint32_t> readbackHost;
         CUMemBuf *sad;
         RGYCudaEvent mapEvent;
         std::vector<RGYDegrainSAD> *sadHost;
@@ -180,6 +182,7 @@ protected:
             scaledThSCD1(0),
             scaledThSCD2(0),
             disableMask(0),
+            readbackHost(),
             sad(nullptr),
             mapEvent(),
             sadHost(nullptr),
@@ -273,10 +276,13 @@ protected:
     std::vector<std::unique_ptr<CUFrameBuf>> m_cacheFrames;
     std::array<RGYFrameInfo, DEGRAIN_CACHE_SIZE> m_cacheFrameRefs;
     std::array<std::shared_ptr<CUFrameBuf>, DEGRAIN_CACHE_SIZE> m_cacheFrameOwners;
+    std::shared_ptr<CUFrameBuf> m_sourceOutputFrameOwner;
+    RGYFrameInfo m_sourceOutputFrameInfo;
     NVEncDegrainKernelProgram m_degrain;
     NVEncDegrainKernelProgram m_degrainChroma;
     NVEncDegrainKernelProgram m_degrainPel1;
     std::unordered_map<std::string, NVEncDegrainKernelProgram> m_degrainMotionSearchPrograms;
+    int m_analysisLumaCacheFrames;
     RGYDegrainAnalysisState m_analysis;
     RGYDegrainAnalyzeResultSet m_directAnalyzeResultSet;
     RGYDegrainAnalyzeResult m_boundAnalyzeResult;
@@ -285,6 +291,7 @@ protected:
     std::deque<std::unique_ptr<PendingSceneChange>> m_pendingSceneChange;
     std::shared_ptr<RGYDegrainBufferPool> m_sideDataBufferPool;
     std::array<std::vector<RGYDegrainSAD>, SCENE_CHANGE_READBACK_POOL_SIZE> m_sceneChangeReadbackSAD;
+    std::vector<std::shared_ptr<uint32_t>> m_sceneChangeReadbackPool;
     std::unique_ptr<CUMemBuf> m_sceneChangeCounts;
     std::unique_ptr<CUMemBuf> m_sceneChangeDisableMask;
     int m_sceneChangeReadbackSADIndex;

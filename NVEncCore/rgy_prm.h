@@ -101,6 +101,7 @@ static const int RGY_AUDIO_QUALITY_DEFAULT = 0;
 #define ENABLE_VPP_FILTER_CHROMASHIFT  (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEBLOCK      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEFLICKER    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_AUTOLEVELS   (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_STAB         (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_COLORFIX     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DEHALO       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
@@ -108,6 +109,7 @@ static const int RGY_AUDIO_QUALITY_DEFAULT = 0;
 #define ENABLE_VPP_FILTER_HQDERING     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_GUIDEDFILTER (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_CLAHE        (ENCODER_QSV || ENCODER_NVENC)
+#define ENABLE_VPP_FILTER_MOSQUITONR   (ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_DEHAZE       (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_WARPSHARP    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_DETAILSHARPEN (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
@@ -248,6 +250,7 @@ enum class VppType : int {
     CL_DEHALO,
     CL_FINEDEHALO,
     CL_HQDERING,
+    CL_MOSQUITONR,
     CL_GUIDEDFILTER,
     CL_CLAHE,
     CL_DEHAZE,
@@ -270,6 +273,9 @@ enum class VppType : int {
     CL_FRUC,
 
     CL_PAD,
+    CL_HDR10PLUS_GEN,
+
+    CL_AUTOLEVELS,
 
     CL_MAX,
 };
@@ -629,6 +635,15 @@ static const int   FILTER_DEFAULT_CLAHE_TILES_X = 8;
 static const int   FILTER_DEFAULT_CLAHE_TILES_Y = 8;
 static const float FILTER_DEFAULT_CLAHE_SLOPE = 3.0f;
 
+static const int   FILTER_DEFAULT_MOSQUITONR_STRENGTH = 16;
+static const int   FILTER_DEFAULT_MOSQUITONR_RESTORE = 128;
+static const int   FILTER_DEFAULT_MOSQUITONR_RADIUS = 2;
+// 各パラメータの受理範囲。範囲外は丸めずにエラーにする。
+static const int   FILTER_MOSQUITONR_STRENGTH_MAX = 32;
+static const int   FILTER_MOSQUITONR_RESTORE_MAX = 128;
+static const int   FILTER_MOSQUITONR_RADIUS_MIN = 1;
+static const int   FILTER_MOSQUITONR_RADIUS_MAX = 2;
+
 static const int   FILTER_DEFAULT_DEHAZE_PATCH_RADIUS = 7;
 static const float FILTER_DEFAULT_DEHAZE_OMEGA = 0.95f;
 static const float FILTER_DEFAULT_DEHAZE_T_FLOOR = 0.1f;
@@ -682,6 +697,21 @@ static const float FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD = 2.0f;
 static const int   FILTER_DEFAULT_DEFLICKER_FRAMES = 30;
 static const bool  FILTER_DEFAULT_DEFLICKER_PREDICTOR = true;
 static const bool  FILTER_DEFAULT_DEFLICKER_CHROMA = false;
+
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL = true;
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA = false;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMA = 1.0;
+static const double FILTER_DEFAULT_AUTOLEVELS_MIDPOINT = 0.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMAX = 1.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMIN = -1.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_RADIUS = 7;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH = 20;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH = 12;
+static const double FILTER_DEFAULT_AUTOLEVELS_SC2_PERC = 33.33;
+static const double FILTER_DEFAULT_AUTOLEVELS_IGNORE = 1.0 / 512.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_BORDER = 0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE = 100;
+static const int    FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO = -1;
 static const float FILTER_DEFAULT_STAB_STRENGTH = 1.0f;
 static const float FILTER_DEFAULT_STAB_DAMPING = 0.9f;
 static const float FILTER_DEFAULT_STAB_TRUST_THRESHOLD = 0.3f;
@@ -853,14 +883,22 @@ enum HDR2SDRToneMap {
     HDR2SDR_MOBIUS,
     HDR2SDR_REINHARD,
     HDR2SDR_BT2390,
+    HDR2SDR_BT2446A,
+    HDR2SDR_BT2446A_PREVIEW,
 };
 
+static inline bool hdr2sdr_is_bt2446a(HDR2SDRToneMap tonemap) {
+    return tonemap == HDR2SDR_BT2446A || tonemap == HDR2SDR_BT2446A_PREVIEW;
+}
+
 const CX_DESC list_vpp_hdr2sdr[] = {
-    { _T("none"),     HDR2SDR_DISABLED },
-    { _T("hable"),    HDR2SDR_HABLE },
-    { _T("mobius"),   HDR2SDR_MOBIUS },
-    { _T("reinhard"), HDR2SDR_REINHARD },
-    { _T("bt2390"),   HDR2SDR_BT2390 },
+    { _T("none"),             HDR2SDR_DISABLED },
+    { _T("hable"),            HDR2SDR_HABLE },
+    { _T("mobius"),           HDR2SDR_MOBIUS },
+    { _T("reinhard"),         HDR2SDR_REINHARD },
+    { _T("bt2390"),           HDR2SDR_BT2390 },
+    { _T("bt2446a"),          HDR2SDR_BT2446A },
+    { _T("bt2446a-preview"),  HDR2SDR_BT2446A_PREVIEW },
     { NULL, 0 }
 };
 
@@ -2575,6 +2613,7 @@ struct VppNnedi {
     VppNnediNSize nsize;
     int nns;
     VppNnediQuality quality;
+    VppFpPrecision precision;
     int prescreen;
     VppNnediErrorType errortype;
     int clamp;
@@ -3224,6 +3263,37 @@ struct VppDeflicker {
     VppDeflicker();
     bool operator==(const VppDeflicker &x) const;
     bool operator!=(const VppDeflicker &x) const;
+    tstring print() const;
+};
+
+struct VppAutoLevels {
+    bool enable;
+    bool autolevel;
+    bool autogamma;
+    double gamma;
+    double midpoint;
+    double gammax;
+    double gammin;
+    int radius;
+    int scene_thresh;
+    int sc2_thresh;
+    double sc2_perc;
+    double ignore_low;
+    double ignore_high;
+    int border;
+    int border_l;
+    int border_r;
+    int border_t;
+    int border_b;
+    int min_range;
+    int input_low;
+    int input_high;
+    int output_low;
+    int output_high;
+
+    VppAutoLevels();
+    bool operator==(const VppAutoLevels &x) const;
+    bool operator!=(const VppAutoLevels &x) const;
     tstring print() const;
 };
 
@@ -4018,6 +4088,21 @@ struct VppClahe {
     tstring print() const;
 };
 
+// 輪郭周辺のモスキートノイズを、変化の小さい方向に沿った平滑化と低域の復元で抑える。
+struct VppMosquitoNR {
+    bool enable;
+    int strength;
+    int restore;
+    int radius;
+    bool chroma;
+
+    VppMosquitoNR();
+    bool operator==(const VppMosquitoNR& x) const;
+    bool operator!=(const VppMosquitoNR& x) const;
+    bool valid() const;
+    tstring print() const;
+};
+
 // dark channel priorによる輝度プレーンの霧除去。
 struct VppDehaze {
     bool enable;
@@ -4095,11 +4180,13 @@ struct RGYParamVpp {
     VppChromaShift chromashift;
     VppDeblock deblock;
     VppDeflicker deflicker;
+    VppAutoLevels autolevels;
     VppStab stab;
     VppColorFix colorfix;
     VppDehalo dehalo;
     VppFineDehalo finedehalo;
     VppDering dering;
+    VppMosquitoNR mosquitonr;
     VppGuidedfilter guidedfilter;
     VppClahe clahe;
     VppDehaze dehaze;
@@ -4335,6 +4422,9 @@ struct RGYParamInput {
     ~RGYParamInput();
 };
 
+// 角度は360で剰余を取るため、360はclear専用の値とする。
+static constexpr int RGY_VIDEO_DISP_ROTATION_CLEAR = 360;
+
 struct RGYParamCommon {
     tstring inputFilename;        //入力ファイル名
     tstring outputFilename;       //出力ファイル名
@@ -4347,6 +4437,7 @@ struct RGYParamCommon {
     CspTransfer atcSei;
     bool hdr10plusMetadataCopy;
     tstring dynamicHdr10plusJson;
+    bool hdr10plusGen;
     bool doviRpuMetadataCopy;
     tstring doviRpuFile;
     RGYDOVIRpuConvertParam doviRpuParams;
@@ -4355,9 +4446,10 @@ struct RGYParamCommon {
     std::string videoCodecTag;
     tstring avcodec_videnc_prms;
     std::vector<tstring> videoMetadata;
+    std::optional<int> videoDispRotation; // 未指定は入力の表示回転行列を引き継ぐ。
     std::vector<tstring> formatMetadata;
     float seekRatio;               //指定された秒数分先頭を飛ばす
-    float seekSec;               //指定された秒数分先頭を飛ばす
+    double seekSec;              //指定された秒数分先頭を飛ばす
     double seekToSec;
     int nSubtitleSelectCount;
     SubtitleSelect **ppSubtitleSelectList;

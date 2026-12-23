@@ -130,6 +130,7 @@
     - [--atc-sei \<string\> or \<int\> \[HEVC only\]](#--atc-sei-string-or-int-hevc-only)
     - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
     - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+    - [--dhdr10-gen](#--dhdr10-gen)
     - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
     - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
     - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -157,6 +158,7 @@
     - [--video-streamid \<int\>](#--video-streamid-int)
     - [--video-tag  \<string\>](#--video-tag--string)
     - [--video-metadata \<string\> or \<string\>=\<string\>](#--video-metadata-string-or-stringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
     - [--avcodec-prms \<string\>](#--avcodec-prms-string)
     - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
     - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -255,11 +257,13 @@
     - [--vpp-chromashift \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-chromashift-param1value1param2value2)
     - [--vpp-deblock \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deblock-param1value1param2value2)
     - [--vpp-deflicker \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deflicker-param1value1param2value2)
+    - [--vpp-autolevels \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-autolevels-param1value1param2value2)
     - [--vpp-stab \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-stab-param1value1param2value2)
     - [--vpp-colorfix \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-colorfix-param1value1param2value2)
     - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
     - [--vpp-finedehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-finedehalo-param1value1param2value2)
     - [--vpp-hqdering \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-hqdering-param1value1param2value2)
+    - [--vpp-mosquitonr \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-mosquitonr-param1value1param2value2)
     - [--vpp-edgelevel \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-edgelevel-param1value1param2value2)
     - [--vpp-msharpen \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-msharpen-param1value1param2value2)
     - [--vpp-cas \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-cas-param1value1param2value2)
@@ -290,6 +294,7 @@
     - [--cuda-schedule \<string\>](#--cuda-schedule-string)
     - [--cuda-stream \<int\>](#--cuda-stream-int)
     - [--cuda-mt \<int\>](#--cuda-mt-int)
+    - [--nvenc-thread \<auto|0|1\>](#--nvenc-thread-auto01)
     - [--disable-nvml \<int\>](#--disable-nvml-int)
     - [--disable-dx11](#--disable-dx11)
     - [--output-buf \<int\>](#--output-buf-int)
@@ -1089,6 +1094,9 @@ hevc:  main, high
 
 这种情况下请使用 avsw 读取文件。
 
+### --dhdr10-gen
+从编码器输入的每一帧计算 HDR10+ Profile A 元数据，并插入 HEVC 或 AV1 输出。需要 PQ、BT.2020 非恒定亮度 10 位 P010 或 YUV444 CUDA 输出。增加一帧缓冲，不生成中间文件。不可与 `--dhdr10-info` 同时使用。
+
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 按指定的 Dolby Vision profile 输出文件。建议与 [--dolby-vision-rpu](#--dolby-vision-rpu-string-hevc-av1) 一起使用。
 
@@ -1248,7 +1256,7 @@ avhw 读取器的限制：该选项使用时间戳将帧从解码顺序重排为
 
 格式为 hh:mm:ss.ms。"hh" 或 "mm" 可以省略。转码将从这一指定的视频时间开始。
 
-与[--trim](#--trim-intintintintintint)相比，这一设置不那么精确但更快。如果你需要精确，请使用[--trim](#--trim-intintintintintint)。
+avhw/avsw 会跳到附近的关键帧，因此速度快但不精确。avi/avs/vpy 则从该时刻对应的帧开始。如果需要精确的帧范围，请使用[--trim](#--trim-intintintintintint)。
 
 ```
 示例 1: --seek 0:01:15.400
@@ -1329,6 +1337,15 @@ avhw 读取器的限制：该选项使用时间戳将帧从解码顺序重排为
 例3: 设定metadata
 --video-metadata 1?title="video title" --video-metadata 1?language=jpn
  ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+设置 MP4/MOV 等支持显示矩阵的容器中的输出显示旋转，不旋转像素。
+
+- `auto`（默认）：原样继承输入的显示矩阵。
+- `clear`：不复制输入的显示矩阵。
+- 整数：用指定角度的显示矩阵替换输入的显示矩阵，单位为度，正值表示逆时针。
+
+示例：`--vpp-rotate 90 --video-disp-rotation clear` 旋转像素，不继承输入的显示旋转。
 
 ### --avcodec-prms &lt;string&gt;
 以 key=value 格式（逗号分隔）设置 avcodec 视频编码器的参数。
@@ -1998,11 +2015,13 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
 - [--vpp-chromashift](#--vpp-chromashift-param1value1param2value2)
 - [--vpp-deblock](#--vpp-deblock-param1value1param2value2)
 - [--vpp-deflicker](#--vpp-deflicker-param1value1param2value2)
+- [--vpp-autolevels](#--vpp-autolevels-param1value1param2value2)
 - [--vpp-stab](#--vpp-stab-param1value1param2value2)
 - [--vpp-colorfix](#--vpp-colorfix-param1value1param2value2)
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
 - [--vpp-finedehalo](#--vpp-finedehalo-param1value1param2value2)
 - [--vpp-hqdering](#--vpp-hqdering-param1value1param2value2)
+- [--vpp-mosquitonr](#--vpp-mosquitonr-param1value1param2value2)
 - [--vpp-edgelevel](#--vpp-edgelevel-param1value1param2value2)
 - [--vpp-cas](#--vpp-cas-param1value1param2value2)
 - [--vpp-detailsharpen](#--vpp-detailsharpen-param1value1param2value2)
@@ -2093,6 +2112,14 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
     - bt2390  
       BT.2390中规定的色调映射(EETF)
   
+    - bt2446a  
+      使用ITU-R BT.2446方式A将BT.2020非恒定亮度HLG转换为BT.709。  
+      仅支持source_peak=1000和ldr_nits=100。approx_gamma、scene_ref和desat_*不用于此转换。  
+      与--vpp-libplacebo-tonemapping同时使用或显式指定与SDR输出矛盾的HDR元数据会报错；copy指定的HDR元数据不会传递到输出。
+
+    - bt2446a-preview  
+      在bt2446a基础上进行固定校正，将HLG 75%参考白映射到90 nit，并在80 nit以上应用肩部处理。
+
   - source_peak=&lt;float&gt;  (默认: 1000.0)  
   
   - ldr_nits=&lt;float&gt;  (默认: 100.0)  
@@ -2118,8 +2145,15 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
   
 例3: 使用 hdr2sdr (hable色调映射) 并设定coefs (例子中的参数是默认参数)
 --vpp-colorspace hdr2sdr=hable,source_peak=1000.0,ldr_nits=100.0,a=0.22,b=0.3,c=0.1,d=0.2,e=0.01,f=0.3
+
+例4: 使用参考白校正的BT.2446方式A
+--vpp-colorspace hdr2sdr=bt2446a-preview
+
+例5: 显式指定输入颜色信息
+--vpp-colorspace hdr2sdr=bt2446a-preview,matrix=bt2020nc:bt709,colorprim=bt2020:bt709,transfer=arib-std-b67:bt709,range=limited:limited
+
   
-例4: 使用 lut3d
+例6: 使用 lut3d
 --vpp-colorspace lut3d="example.cube",lut3d_interp=trilinear
 ```
 
@@ -2464,6 +2498,12 @@ RFF（Reflect the Repeat Field）标记。可以解决由于 RFF 引发的 avsyn
 
 - quality=&lt;string&gt;
   质量模式。`fast` (默认) 或 `slow`。
+
+- prec=&lt;string&gt;
+  选择预测网络的计算精度。
+  - `auto`（默认）优先使用`fp16`，不可用时自动使用`fp32`。
+  - `fp32`使用原有的FP32实现。
+  - `fp16`使用Tensor Core进行FP16输入、FP32累加的乘加运算。要求滤镜输入为8位，GPU为SM75或更高版本，且程序使用CUDA 10.2或更高版本编译并支持该功能。`quality=fast`和`quality=slow`均支持所有`nsize`和`nns`值。不满足条件时，显式指定`fp16`会报错。输出可能与`fp32`不同。
 
 - prescreen=&lt;int&gt;
   支持 `2/3/4`。`0/1` 尚未实现。默认: `2`。
@@ -3519,6 +3559,7 @@ npp dll可以在[这里](https://github.com/rigaya/NVEnc/releases/tag/8.01) (npp
           模式 21 和 23 需要 VFX SDK 1.3 或更新版本的 nvngx_vsr.dll，且需要 Ampere 或更新的 GPU。
           模式 5 - 7、20、22 为 NVIDIA 保留，不能使用。
           模式 8 - 15 不改变帧尺寸，要求输出分辨率与输入相同。
+          使用模式 4 和 23 时，将 `--output-res` 设为输入分辨率（使用 `--crop` 时为裁剪后的分辨率），即可在原分辨率下进行画质修复。
         - vsr-strength=&lt;float&gt;  
           ngx-vsr 效果的强度 (0.0 - 1.0, default=1.0)
           值越大增强效果越强。
@@ -3708,6 +3749,39 @@ H.264 非强滤波风格的空间去块滤镜。这是作用于输入图像的 V
   --vpp-deflicker strength=0.8,damping=0.9,frames=60,predictor=false,chroma=true
   ```
 
+### --vpp-autolevels [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+根据同一场景中相邻帧的亮度统计调整YUV电平和色度增益。在`--vpp-deflicker`之后运行。
+
+| 参数 | 默认值 | 说明 |
+|:--|:--|:--|
+| autolevel | true | 从亮度直方图估计输入电平。设为false且未指定输入电平时，使用采样值的完整范围。 |
+| autogamma | false | 根据同一场景内的平均亮度自动估算伽马。 |
+| gamma | 1.0 | 手动设置伽马，必须大于0。启用autogamma时不使用此值。 |
+| midpoint | 0.5 | 自动伽马的目标中点，必须大于0且小于1。 |
+| gammin, gammax | 1/gammax, 1.5 | 自动伽马的上下限。gammin为0.1～1.0，gammax为1.0～10.0。 |
+| radius | 7 | 当前帧前后各纳入统计的帧数，最小为0。输出另有2帧延迟，以便异步读取统计结果。 |
+| scene_thresh | 20 | 初次场景切换检测的亮度变化阈值，范围0～255。 |
+| sc2_thresh | 12 | 二次检测的像素亮度差阈值，范围0～256。设为256可禁用二次检测。 |
+| sc2_perc | 33.33 | 二次检测所需的变化像素比例，范围为0%以上且小于100%。 |
+| ignore | 1/512 | 亮度直方图两端分别排除的像素比例，范围0～0.45。 |
+| ignore_low, ignore_high | ignore | 分别覆盖暗部和亮部的排除比例。 |
+| border, border_l, border_r, border_t, border_b | 0 | 排除在统计之外的边缘宽度，以像素为单位。每边取通用设置和该边设置的较大值。 |
+| min_range | 100 | 当前帧的亮度范围小于此值时减弱调整。设为0可禁用，否则范围为64～128。 |
+| input_low, input_high | 自动 | 指定输入电平，范围0～255。两者均指定时，下限必须小于上限。 |
+| output_low, output_high | 自动 | 指定输出电平，范围0～255。有限范围默认为16/235，完整范围默认为0/255。 |
+
+输入和输出电平及场景切换阈值以8位为基准，并在内部转换为实际处理位深。可以用`-1`显式选择自动电平。电平范围使用输入VUI；输入未指定范围时，可显式指定`--colorrange full`或`--colorrange limited`。
+
+- 示例
+
+  ```
+  --vpp-autolevels
+  --vpp-autolevels radius=1,border=8,ignore_high=0.01
+  --vpp-autolevels autolevel=false,autogamma=true,gammax=10
+  ```
+
+参考了Theodor Anschütz、Jim Battle和StainlessS的AutoLevels行为。
+
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
 CUDA 相机抖动稳定器。通过相位相关性从亮度平面估计帧间平移，并对画面进行形变补偿。
 
@@ -3862,6 +3936,23 @@ DCT 振铃（ringing）抑制滤镜。默认对亮度进行处理。
   ```
   --vpp-hqdering
   --vpp-hqdering mrad=2,mthr=12,sigma=2.0,protect=true,edge=scharr
+  ```
+
+### --vpp-mosquitonr [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+沿变化最小的方向对每个像素进行平滑，抑制轮廓周围的 mosquito noise。默认只处理亮度，色差原样输出。
+
+- **参数**
+  - `strength=<int>`（默认 16，范围 0–32）平滑强度。设为 0 时原样输出输入。
+  - `restore=<int>`（默认 128，范围 0–128）还原原始低频成分的比例，以 1/128 为单位。0 表示只做平滑，128 表示低频系数全部取自原图。
+  - `radius=<int>`（默认 2，取 1 或 2）方向搜索的范围，分别使用 3×3 或 5×5 邻域。
+  - `chroma=<bool>`（默认 off）设为 on 时对色差应用相同设置，方向由各平面独立选取。
+
+被处理的平面宽高至少需要 4 像素。若对 4:2:0 视频同时处理色差，画面宽高至少需要 8 像素。
+
+- 示例
+  ```
+  --vpp-mosquitonr
+  --vpp-mosquitonr strength=24,restore=64,radius=1,chroma=on
   ```
 
 ### --vpp-edgelevel [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
@@ -4540,9 +4631,11 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   - model=&lt;string&gt;  
     ONNX 模型文件路径（必需）。指定了 `--vpp-onnx-model-dir` 时，models.json 中注册的模型可省略扩展名。
   - provider=&lt;string&gt; （默认：auto）  
-    执行提供器。auto / cuda / tensorrt (trt)
+    执行提供器。auto / cuda / tensorrt (trt)。`auto` 优先使用 TensorRT，TensorRT 不可用或无法构建该模型的引擎时回退到 CUDA。
   - prec=&lt;string&gt; （默认：auto）  
-    TensorRT 计算精度。auto / fp16 (f16) / fp32 (f32)。使用 TensorRT 时 auto 为 fp16。CUDA 提供器使用 fp32。
+    推理精度。auto / fp16 (f16) / fp32 (f32)。该设置用于 TensorRT 构建引擎，CUDA 提供器按 fp32 运行。  
+    - `provider=auto` / `provider=tensorrt`：auto 会构建 fp16 引擎。TensorRT 在构建引擎时从 fp32 模型转换，因此不需要额外的模型文件。  
+    - models.json 中标记 `fp32: true` 的模型（如 NNEDI3）在 auto / tensorrt 下也强制 fp32。
   - colormatrix=&lt;string&gt; （默认：auto）  
     接受与 [`--colormatrix`](#--colormatrix-string) 相同的名称。`--vpp-onnx` 支持 auto / auto_res / smpte170m / bt470bg / bt709 / bt2020nc。旧名称 bt601、bt2020 也作为 smpte170m、bt2020nc 的别名接受。
   - colormatrix_out=&lt;string&gt; （默认：auto）  
@@ -4586,19 +4679,26 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   | Anime4K Restore | anime4k_restore_cnn_l, anime4k_restore_cnn_soft_l, anime4k_restore_cnn_soft_ul, anime4k_restore_cnn_soft_vl, anime4k_restore_cnn_ul, anime4k_restore_cnn_vl |
   | Anime4K Upscale CNN | anime4k_upscale_cnn_s, anime4k_upscale_cnn_s_dn, anime4k_upscale_cnn_m, anime4k_upscale_cnn_m_dn, anime4k_upscale_cnn_l, anime4k_upscale_cnn_l_dn, anime4k_upscale_cnn_ul, anime4k_upscale_cnn_ul_dn, anime4k_upscale_cnn_vl, anime4k_upscale_cnn_vl_dn |
   | Anime4K GAN | anime4k_gan_s_x2, anime4k_gan_m_x2, anime4k_gan_l_x3, anime4k_gan_vl_x3, anime4k_gan_ul_x4, anime4k_gan_uul_x4 |
-  | HDRTVNet++ | hdrtvnetpp_agcm_dynamic, hdrtvnetpp_ensemble_dynamic |
+  | HDRTVNet++ | hdrtvnetpp_agcm_dynamic, hdrtvnetpp_agcm_stable, hdrtvnetpp_ensemble_dynamic, hdrtvnetpp_ensemble_stable |
+  | HDRTVDM | hdrtvdm, hdrtvdm_3dm, hdrtvdm_davinci |
   | FBCNN | fbcnn_color_blind, fbcnn_gray_blind, fbcnn_color_flex, fbcnn_gray_flex |
   | NAFNet | nafnet_gopro_width32, nafnet_reds_width64, nafnet_sidd_width32, nafnet_sidd_width64 |
-  | super-image | pan_2x/3x/4x, pan_bam_2x/3x/4x, carn_2x/3x/4x, carn_bam_2x/3x/4x, a2n_2x/3x/4x, awsrn_bam_2x/3x/4x, msrn_2x/3x/4x |
+  | İvme | ivme_denoise_v1 |
+  | Restormer | restormer_real_denoising |
+  | super-image | pan_2x/3x/4x, pan_bam_2x/3x/4x, carn_2x/3x/4x, carn_bam_2x/3x/4x, a2n_2x/3x/4x, awsrn_bam_2x/3x/4x, msrn_2x/3x/4x, msrn_bam_2x/3x/4x |
   | WebSR | websr_cnn2x_s_rl, websr_cnn2x_s_an, websr_cnn2x_s_3d, websr_cnn2x_m_rl, websr_cnn2x_m_an, websr_cnn2x_m_3d, websr_cnn2x_l_rl, websr_cnn2x_l_an, websr_cnn2x_l_3d |
   | waifu2x CUNet | waifu2x_cunet_scale2x, waifu2x_cunet_noise0, waifu2x_cunet_noise0_scale2x, waifu2x_cunet_noise1, waifu2x_cunet_noise1_scale2x, waifu2x_cunet_noise2, waifu2x_cunet_noise2_scale2x, waifu2x_cunet_noise3, waifu2x_cunet_noise3_scale2x |
   | waifu2x UpConv7 | waifu2x_upconv7_art_scale2x, waifu2x_upconv7_art_noise0_scale2x, waifu2x_upconv7_art_noise1_scale2x, waifu2x_upconv7_art_noise2_scale2x, waifu2x_upconv7_art_noise3_scale2x, waifu2x_upconv7_photo_scale2x, waifu2x_upconv7_photo_noise0_scale2x, waifu2x_upconv7_photo_noise1_scale2x, waifu2x_upconv7_photo_noise2_scale2x, waifu2x_upconv7_photo_noise3_scale2x |
   | waifu2x VGG7 | waifu2x_vgg7_art_scale2x, waifu2x_vgg7_art_noise0, waifu2x_vgg7_art_noise1, waifu2x_vgg7_art_noise2, waifu2x_vgg7_art_noise3, waifu2x_vgg7_art_y_scale2x, waifu2x_vgg7_art_y_noise1, waifu2x_vgg7_art_y_noise2, waifu2x_vgg7_art_y_noise3, waifu2x_vgg7_photo_scale2x, waifu2x_vgg7_photo_noise0, waifu2x_vgg7_photo_noise1, waifu2x_vgg7_photo_noise2, waifu2x_vgg7_photo_noise3, waifu2x_vgg7_ukbench_scale2x |
   | Real-CUGAN | up2x_latest_no_denoise, up2x_latest_conservative, up2x_latest_denoise1x, up2x_latest_denoise2x, up2x_latest_denoise3x, up3x_latest_no_denoise, up3x_latest_conservative, up3x_latest_denoise3x, up4x_latest_no_denoise, up4x_latest_conservative, up4x_latest_denoise3x, upcunet2x_no_denoise, upcunet2x_no_denoise_int8, upcunet2x_no_denoise_int8_v2 |
   | Real-ESRGAN | realesr_animevideov3, realesr_general_x4v3, realesr_general_wdn_x4v3, realesrgan_anime_6b, realesrgan_anime_6b_int8, realesrgan_anime_6b_int8_v3, realesrgan_x2plus, realesrgan_x4plus, realesrgan_x4plus_anime_6b, realesrnet_x4plus |
+  | PULSE | 2x_pulse_fast |
+  | LiveActionV1 | 2xliveactionv1_span_490000 |
+  | VHS2HD | 2xvhs2hd-realplksr |
   | BSRGAN | bsrgan, bsrganx2, bsrnet |
   | RAVU | ravu_lite_r2, ravu_lite_r3, ravu_lite_r4, ravu_r2, ravu_r3, ravu_r4, ravu_3x_r2, ravu_3x_r3, ravu_3x_r4, ravu_zoom_2x_r2, ravu_zoom_2x_r2_ar, ravu_zoom_3x_r2, ravu_zoom_3x_r2_ar, ravu_zoom_4x_r2, ravu_zoom_4x_r2_ar, ravu_zoom_2x_r3, ravu_zoom_2x_r3_ar, ravu_zoom_3x_r3, ravu_zoom_3x_r3_ar, ravu_zoom_4x_r3, ravu_zoom_4x_r3_ar |
   | EDSR | edsr_baseline_x2, edsr_baseline_x3, edsr_baseline_x4 |
+  | EDVR | edvrm_x4_128x128_frames5, edvrm_x4_160x88_frames5 |
   | ESRGAN/FSSR/RealSR | esrgan, fssr_dped, fssr_jpeg, realsr_dped, realsr_jpeg |
   | NNEDI3 | nnedi3_nns16_win8x4, nnedi3_nns16_win8x6, nnedi3_nns32_win8x4, nnedi3_nns32_win8x6, nnedi3_nns64_win8x4, nnedi3_nns64_win8x6, nnedi3_nns128_win8x4, nnedi3_nns128_win8x6, nnedi3_nns256_win8x4, nnedi3_nns256_win8x6 |
   | KAIR Denoise | dncnn3, dncnn_15, dncnn_25, dncnn_50, dncnn_color_blind, dncnn_gray_blind, drunet_color, drunet_color_int8, drunet_gray, drunet_deblocking_color, drunet_deblocking_grayscale, fdncnn_color, fdncnn_color_clip, fdncnn_gray, fdncnn_gray_clip, ffdnet_color, ffdnet_color_clip, ffdnet_gray, ffdnet_gray_clip |
@@ -4610,6 +4710,10 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   --vpp-onnx model=acnet/acnet_s.onnx,provider=cuda,out_res=1920x1080,resize=lanczos4
   --vpp-onnx model=anime4k_restore_cnn_l,out_res=-2x1080
   --vpp-onnx model=hdrtvnetpp_agcm_dynamic,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=hdrtvdm,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=ivme_denoise_v1,noise=15
+  --vpp-onnx model=restormer_real_denoising
+  --vpp-onnx model=2x_pulse_fast
   ```
 
 ### --vpp-onnx-deint [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
@@ -4680,12 +4784,12 @@ PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデ
 ### --vpp-onnx-cache-dir &lt;string&gt;
 用于缓存 TensorRT 引擎的目录。
 
-省略此选项时禁用缓存。首次运行会构建引擎；此后在模型内容、精度、输入形状与运行环境相同的情况下可直接加载缓存引擎，显著缩短启动时间。
+省略时使用按用户划分的默认缓存目录（Windows：`%LOCALAPPDATA%\NVEnc\onnx`，Linux：`$XDG_CACHE_HOME/nvenc/onnx` 或 `~/.cache/nvenc/onnx`）。`provider=auto` 与 `provider=tensorrt` 会使用 TensorRT，因此首次运行会构建引擎；此后在模型内容、精度、输入形状与运行环境相同的情况下可直接加载缓存引擎，显著缩短启动时间。指定 `provider=cuda` 则不使用 TensorRT。
 
 按 NVEnc 版本与修订号、ONNX Runtime 版本、CUDA 驱动 API 版本和 GPU 分别使用不同的子目录。TensorRT 版本不匹配会由 TensorRT 自身的引擎兼容性检查检出，随后相应引擎会重建一次。同一运行环境中的模型共享 timing cache。旧环境的目录不会被自动删除。
 
 ```
---vpp-onnx-cache-dir C:\models\HWEnc-onnx-cache
+--vpp-onnx-cache-dir C:\models\NVEnc-onnx-cache
 ```
 
 ### --vpp-rife-ov [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
@@ -4796,6 +4900,13 @@ PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデ
 - 注意
   - 启用后，通过并行化主机端的 CUDA 控制可能小幅提升性能。
   - 在某些 GPU/驱动上，启用该选项可能导致不稳定。如果出现卡死或崩溃，请尝试禁用该选项。
+
+### --nvenc-thread &lt;auto|0|1&gt;
+设置在Windows和Linux上是否使用专用线程向NVENC提交帧并取回码流。
+
+- auto（默认）仅在指定`--lowlatency`时禁用专用线程。
+- 1始终使用专用线程。
+- 0在主线程执行这两项操作，不影响VPP帧释放线程或CUDA流设置。
 
 ### --disable-nvml &lt;int&gt;
 禁用 NVML GPU 监视器

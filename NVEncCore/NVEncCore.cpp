@@ -60,6 +60,7 @@
 #include "rgy_input_sm.h"
 #include "rgy_input_avcodec.h"
 #include "rgy_output.h"
+#include "rgy_hdr10plus_gen.h"
 #include "rgy_output_avcodec.h"
 #include "rgy_chapter.h"
 #include "rgy_timecode.h"
@@ -71,6 +72,9 @@
 #include "NVEncPipeline.h"
 #include "NVEncCmd.h"
 #include "NVEncCore.h"
+#if ENABLE_PROBE_BUILD
+#include "NVEncProbe.h"
+#endif
 #include "NVEncFilterDelogo.h"
 #include "NVEncFilterConvolution3d.h"
 #include "NVEncFilterDenoiseKnn.h"
@@ -109,6 +113,8 @@
 #include "NVEncFilterChromaShift.h"
 #include "NVEncFilterDeblock.h"
 #include "NVEncFilterDeflicker.h"
+#include "NVEncFilterAutoLevels.h"
+#include "NVEncFilterHdr10plusGen.h"
 #include "NVEncFilterStab.h"
 #include "NVEncFilterColorFix.h"
 #include "NVEncFilterGuidedFilter.h"
@@ -118,6 +124,7 @@
 #include "NVEncFilterDehalo.h"
 #include "NVEncFilterFineDehalo.h"
 #include "NVEncFilterHQDering.h"
+#include "NVEncFilterMosquitoNR.h"
 #include "NVEncFilterMsharpen.h"
 #include "NVEncFilterCas.h"
 #include "NVEncFilterWarpsharp.h"
@@ -356,6 +363,7 @@ NVEncCore::NVEncCore() :
     m_parallelEnc(),
     m_devNames(),
     m_pAbortByUser(nullptr),
+    m_pPreviewAbort(nullptr),
     m_cudaSchedule(CU_CTX_SCHED_AUTO),
     m_stCreateEncodeParams(),
     m_dynamicRC(),
@@ -431,6 +439,10 @@ NVEncCore::~NVEncCore() {
 
 void NVEncCore::SetAbortFlagPointer(bool *abortFlag) {
     m_pAbortByUser = abortFlag;
+}
+
+void NVEncCore::SetPreviewAbortFlagPointer(std::atomic<bool> *abortFlag) {
+    m_pPreviewAbort = abortFlag;
 }
 
 //エンコーダが出力使用する色空間を入力パラメータをもとに取得
@@ -925,7 +937,7 @@ RGY_ERR NVEncCore::InitParallelEncode(InEncodeVideoParam *inputParam, std::vecto
 }
 
 RGY_ERR NVEncCore::InitOutput(InEncodeVideoParam *inputParams, NV_ENC_BUFFER_FORMAT encBufferFormat) {
-    const auto outputVideoInfo = videooutputinfo(m_stCodecGUID, encBufferFormat,
+    auto outputVideoInfo = videooutputinfo(m_stCodecGUID, encBufferFormat,
         (inputParams->codec_rgy == RGY_CODEC_RAW || inputParams->codec_rgy == RGY_CODEC_AVCODEC) &&
         (  RGY_CSP_CHROMA_FORMAT[inputParams->outputCsp] == RGY_CHROMAFMT_RGB
         || RGY_CSP_CHROMA_FORMAT[inputParams->outputCsp] == RGY_CHROMAFMT_RGB_PACKED),
@@ -934,6 +946,8 @@ RGY_ERR NVEncCore::InitOutput(InEncodeVideoParam *inputParams, NV_ENC_BUFFER_FOR
         std::make_pair(m_sar.n(), m_sar.d()),
         m_encFps);
     if (inputParams->codec_rgy == RGY_CODEC_RAW || inputParams->codec_rgy == RGY_CODEC_AVCODEC) {
+        // rawではコーデック設定からVUIを復元できないため、フィルタ後に解決した値を渡す。
+        outputVideoInfo.vui = m_encVUI;
         inputParams->common.AVMuxTarget &= ~RGY_MUX_VIDEO;
     }
 
@@ -942,8 +956,12 @@ RGY_ERR NVEncCore::InitOutput(InEncodeVideoParam *inputParams, NV_ENC_BUFFER_FOR
         muxerCmdline = trim(gen_cmd(inputParams, false, RGYDisableGenCmdFlags::FilePath | RGYDisableGenCmdFlags::CtrlPrms | RGYDisableGenCmdFlags::InputPrms));
     }
 
+    // RGYOutputEncoderPrm はエンコーダの癖に由来する補正(VA-API の HEVC conformance
+    // window、H.264 SPS の色記述・SAR の BSF 後付け)を伝えるもの。NVEnc には該当する
+    // backend が無いので既定値のまま。
     if (auto sts = initWriters(m_pFileWriter, m_pFileWriterListAudio, m_pFileReader, m_AudioReaders,
         &inputParams->common, &inputParams->input, &inputParams->ctrl, outputVideoInfo,
+        RGYOutputEncoderPrm(),
         m_trimParam, m_outputTimebase, m_Chapters, m_hdrseiOut.get(), m_hdr10plus.get(), m_dovirpu.get(), m_encTimestamp.get(),
         false, false, false, rgy_csp_has_alpha(inputParams->outputCsp), inputParams->alphaChannelMode,
         muxerCmdline, m_poolPkt.get(), m_poolFrame.get(), m_pStatus, m_pPerfMonitor, m_pLog); sts != RGY_ERR_NONE) {
@@ -1000,6 +1018,7 @@ RGY_ERR NVEncCore::CheckGPUListByEncoder(std::vector<std::unique_ptr<NVGPUInfo>>
         return RGY_ERR_UNSUPPORTED;
     }
     int highBitDepthSupportCount = 0;
+    RGY_PROBE(bool codecAvailable = false);
     //エンコーダの対応をチェック
     tstring message; //GPUチェックのメッセージ
     for (auto gpu = gpuList.begin(); gpu != gpuList.end(); ) {
@@ -1013,6 +1032,7 @@ RGY_ERR NVEncCore::CheckGPUListByEncoder(std::vector<std::unique_ptr<NVGPUInfo>>
             gpu = gpuList.erase(gpu);
             continue;
         }
+        RGY_PROBE(codecAvailable = true);
         // プロファイルのチェック (新フィールドに基づく)
         GUID codecProfileGUID = GUID_EMPTY;
         if (inputParam->codec_rgy == RGY_CODEC_AV1) {
@@ -1200,6 +1220,11 @@ RGY_ERR NVEncCore::CheckGPUListByEncoder(std::vector<std::unique_ptr<NVGPUInfo>>
 
     PrintMes((gpuList.size() == 0) ? RGY_LOG_ERROR : RGY_LOG_DEBUG, _T("%s\n"), message.c_str());
     if (gpuList.size() == 0) {
+#if ENABLE_PROBE_BUILD
+        if (!codecAvailable) {
+            rgy_probe::remember_failure(rgy_probe::failure("unsupported_codec", nullptr, nullptr, rgy_probe::utf8(message.c_str())));
+        }
+#endif
         return RGY_ERR_DEVICE_NOT_FOUND;
     }
     if (gpuList.size() == 1) {
@@ -1320,6 +1345,7 @@ RGY_ERR NVEncCore::InitDevice(std::vector<std::unique_ptr<NVGPUInfo>> &gpuList, 
     }
     PrintMes(RGY_LOG_DEBUG, _T("InitDevice: device #%d (%s) selected.\n"), (*gpu)->id(), (*gpu)->name().c_str());
     m_dev = std::move(*gpu);
+    RGY_PROBE(rgy_probe::set_device(nvenc_probe_device_identity(m_dev->id(), m_dev->cudevicetx())));
     if (inputParam->codec_rgy == RGY_CODEC_RAW || inputParam->codec_rgy == RGY_CODEC_AVCODEC) {
         PrintMes(RGY_LOG_DEBUG, _T("raw or avcodec output selected, skip initializing encoder.\n"));
         return RGY_ERR_NONE;
@@ -1460,6 +1486,7 @@ RGY_ERR NVEncCore::Deinitialize() {
     PrintMes(RGY_LOG_DEBUG, _T("Closing logger...\n"));
     m_pLog.reset();
     m_pAbortByUser = nullptr;
+    m_pPreviewAbort = nullptr;
     m_trimParam.list.clear();
     m_trimParam.offset = 0;
     //すべてのエラーをflush - 次回に影響しないように
@@ -1749,6 +1776,7 @@ bool NVEncCore::enableCuvidResize(const InEncodeVideoParam *inputParam) const {
             || inputParam->vpp.decimate.enable
             || inputParam->vpp.mpdecimate.enable
             || inputParam->vpp.overlay.size() > 0
+            || inputParam->vpp.descale.enable
             || inputParam->vppnv.ngxTrueHDR.enable
             || inputParam->vpp.fruc.enable);
 }
@@ -1879,6 +1907,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
         return RGY_ERR_UNSUPPORTED;
     }
     if (inputParam->codec_rgy == RGY_CODEC_AV1 && !m_dev->encoder()->checkAPIver(12, 0)) {
+        RGY_PROBE(rgy_probe::remember_failure(rgy_probe::failure("unsupported_codec", nullptr, nullptr, "AV1 requires NVENC API 12.0 or later.")));
         PrintMes(RGY_LOG_ERROR, _T("Selected codec %s requires NVENC API v12.0 or later.\n"), CodecToStr(inputParam->codec_rgy).c_str());
         return RGY_ERR_UNSUPPORTED;
     }
@@ -1886,6 +1915,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
     m_stCodecGUID = codec_guid_rgy_to_enc(inputParam->codec_rgy);
     auto codecFeature = m_dev->encoder()->getCodecFeature(m_stCodecGUID);
     if (codecFeature == nullptr) {
+        RGY_PROBE(rgy_probe::remember_failure(rgy_probe::failure("unsupported_codec")));
         PrintMes(RGY_LOG_ERROR, _T("Selected codec (%s) is not supported.\n"), CodecToStr(inputParam->codec_rgy).c_str());
         return RGY_ERR_UNSUPPORTED;
     }
@@ -2749,7 +2779,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
     }
 
     auto require_repeat_headers = [this, inputParam]() {
-        return m_hdr10plus || m_hdr10plusMetadataCopy || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || inputParam->ctrl.parallelEnc.isEnabled();
+        return m_hdr10plus || m_hdr10plusMetadataCopy || inputParam->common.hdr10plusGen || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || inputParam->ctrl.parallelEnc.isEnabled();
     };
 
     if (inputParam->codec_rgy == RGY_CODEC_AV1) {
@@ -2984,7 +3014,8 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
     return RGY_ERR_NONE;
 }
 
-std::vector<VppType> NVEncCore::InitFiltersCreateVppList(const InEncodeVideoParam *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired) {
+// デバイスに依存する置換より前の列挙を、通常経路とpreviewの履歴判定で共有する。
+std::vector<VppType> NVEncCore::CreateVppFilterOrder(const InEncodeVideoParam *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired) {
     std::vector<VppType> filterPipeline;
     filterPipeline.reserve((size_t)VppType::CL_MAX);
     const bool useInputCspForDeint = inputParam->vpp.deintCsp == VppDeintCsp::Input && vpp_deinterlacer_filter_count_wo_vppnv(inputParam) > 0;
@@ -3084,6 +3115,7 @@ std::vector<VppType> NVEncCore::InitFiltersCreateVppList(const InEncodeVideoPara
     if (inputParam->vpp.chromashift.enable) filterPipeline.push_back(VppType::CL_CHROMASHIFT);
     if (inputParam->vpp.deblock.enable)    filterPipeline.push_back(VppType::CL_DEBLOCK);
     if (inputParam->vpp.deflicker.enable)  filterPipeline.push_back(VppType::CL_DEFLICKER);
+    if (inputParam->vpp.autolevels.enable) filterPipeline.push_back(VppType::CL_AUTOLEVELS);
     if (inputParam->vpp.stab.enable)       filterPipeline.push_back(VppType::CL_STAB);
     if (inputParam->vpp.colorfix.enable)   filterPipeline.push_back(VppType::CL_COLORFIX);
     if (inputParam->vpp.dehaze.enable)     filterPipeline.push_back(VppType::CL_DEHAZE);
@@ -3093,6 +3125,7 @@ std::vector<VppType> NVEncCore::InitFiltersCreateVppList(const InEncodeVideoPara
     if (inputParam->vpp.dehalo.enable)     filterPipeline.push_back(VppType::CL_DEHALO);
     if (inputParam->vpp.finedehalo.enable) filterPipeline.push_back(VppType::CL_FINEDEHALO);
     if (inputParam->vpp.dering.enable)     filterPipeline.push_back(VppType::CL_HQDERING);
+    if (inputParam->vpp.mosquitonr.enable) filterPipeline.push_back(VppType::CL_MOSQUITONR);
     if (inputParam->vpp.msharpen.enable)   filterPipeline.push_back(VppType::CL_MSHARPEN);
     if (inputParam->vpp.cas.enable)        filterPipeline.push_back(VppType::CL_CAS);
     if (inputParam->vpp.warpsharp.enable)  filterPipeline.push_back(VppType::CL_WARPSHARP);
@@ -3111,6 +3144,14 @@ std::vector<VppType> NVEncCore::InitFiltersCreateVppList(const InEncodeVideoPara
     if (inputParam->vpp.anime4k.enable)     filterPipeline.push_back(VppType::CL_ANIME4K);
     if (inputParam->vpp.fruc.enable)     filterPipeline.push_back(VppType::CL_FRUC);
     if (inputParam->vppnv.nvvfxFrameGen.enable) filterPipeline.push_back(VppType::NVVFX_FRAME_GENERATION);
+    // エンコーダへ渡す画素を測るため、すべてのフィルタの後に置く。
+    if (inputParam->common.hdr10plusGen)  filterPipeline.push_back(VppType::CL_HDR10PLUS_GEN);
+
+    return filterPipeline;
+}
+
+std::vector<VppType> NVEncCore::InitFiltersCreateVppList(const InEncodeVideoParam *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired) {
+    auto filterPipeline = CreateVppFilterOrder(inputParam, cspConvRequired, cropRequired, resizeRequired);
 
     if (filterPipeline.size() == 0) {
         return filterPipeline;
@@ -3214,20 +3255,20 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
         }
     }
     RGY_VPP_RESIZE_TYPE resizeRequired = RGY_VPP_RESIZE_TYPE_NONE;
-    // ngx-vsr quality 8-15 (denoise/deblur) from VFX SDK 1.2 nvngx_vsr.dll
-    // run at input=output resolution; the resize filter must be created even
-    // when no resize is requested (requires an explicit --output-res matching
-    // the input resolution). 16-19 (high-bitrate) are upscalers like 1-4 and
-    // follow the normal resize rules.
+    // 明示した出力解像度が入力と同じ場合でも、VSRの画質復元を適用する。
 #if (ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO)) || CUFILTERS || CLFILTERS_AUF
+    const auto ngxVsrQuality = inputParam->vppnv.ngxVSR.quality;
     const bool ngxVsrSameRes = inputParam->vpp.resize_algo == RGY_VPP_RESIZE_NGX_VSR
-        && inputParam->vppnv.ngxVSR.quality >= 8
-        && inputParam->vppnv.ngxVSR.quality <= 15;
+        && (ngxVsrQuality == 4 || (ngxVsrQuality >= 8 && ngxVsrQuality <= 15) || ngxVsrQuality == 23);
 #else
     const bool ngxVsrSameRes = false;
 #endif
+    // --vpp-descale changes resolution before resize. If --output-res matches the
+    // input size, the normal size check would skip resize and leave descale output as-is.
+    const bool descaleWithOutputRes = inputParam->vpp.descale.enable
+        && resizeWidth > 0 && resizeHeight > 0;
     if ((resizeWidth > 0 && resizeHeight > 0) &&
-        (croppedWidth != resizeWidth || croppedHeight != resizeHeight || ngxVsrSameRes)) {
+        (croppedWidth != resizeWidth || croppedHeight != resizeHeight || ngxVsrSameRes || descaleWithOutputRes)) {
         resizeRequired = getVppResizeType(inputParam->vpp.resize_algo);
         if (resizeRequired == RGY_VPP_RESIZE_TYPE_UNKNOWN) {
             PrintMes(RGY_LOG_ERROR, _T("Unknown resize type.\n"));
@@ -3350,7 +3391,10 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     };
 
     size_t ifilter = 0;
-    if (filterPipeline.size() > 0 && (inputFrame.csp != firstFilterCsp || filterPipeline.front() == VppType::CL_CROP)) {
+    // AutoLevelsが最初に来る場合も、出力が遅延する前に入力面の解放をキューで管理できるようにする。
+    if (!filterPipeline.empty() && (inputFrame.csp != firstFilterCsp
+        || filterPipeline.front() == VppType::CL_CROP
+        || filterPipeline.front() == VppType::CL_AUTOLEVELS)) {
         if (filterPipeline.front() == VppType::CL_CROP) {
             ifilter++;
         }
@@ -3511,6 +3555,8 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
 
 RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufilters,
     RGYFrameInfo & inputFrame, const VppType vppType, const InEncodeVideoParam *inputParam, [[maybe_unused]] const sInputCrop *crop, const std::pair<int, int> resize, VideoVUIInfo& vuiInfo) {
+    // 入力の色空間変換は初期化処理が行うため、診断構成では個々のフィルタを生成しない。
+#if !ENABLE_PROBE_BUILD
     //フィルタが必要
     //colorspace
     if (vppType == VppType::CL_COLORSPACE) {
@@ -3663,6 +3709,7 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         param->nnedi.nsize = inputParam->vpp.nnedi.nsize;
         param->nnedi.nns = inputParam->vpp.nnedi.nns;
         param->nnedi.quality = inputParam->vpp.nnedi.quality;
+        param->nnedi.precision = inputParam->vpp.nnedi.precision;
         param->nnedi.prescreen = inputParam->vpp.nnedi.prescreen;
         param->nnedi.errortype = inputParam->vpp.nnedi.errortype;
         param->nnedi.clamp = inputParam->vpp.nnedi.clamp;
@@ -3877,6 +3924,11 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         param->provider = _T("auto");
         param->precision = inputParam->vpp.onnxDeint.precision;
         param->cacheDir = inputParam->vpp.onnx.cacheDir;
+        if (param->cacheDir.empty()) {
+            // provider=auto は TensorRT を優先するため、未指定でもユーザー単位の
+            // engineキャッシュを使う (未指定のままだと実行ごとにengine再構築になる)。
+            param->cacheDir = NVEncFilterOnnx::defaultCacheDir();
+        }
         param->timebase = m_outputTimebase;
         param->mode = inputParam->vpp.onnxDeint.mode;
         param->vhsRestore = inputParam->vpp.onnxDeint.operation == VppOnnxDeintOperation::VhsRestore;
@@ -4864,6 +4916,55 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;
     }
+    if (vppType == VppType::CL_HDR10PLUS_GEN) {
+        auto filter = std::make_unique<NVEncFilterHdr10plusGen>();
+        auto param = std::make_shared<NVEncFilterParamHdr10plusGen>();
+        // エンコーダが出力するVUIで判定・換算する。InitFilters()の最後でm_encVUIを決めるのと同じ手順。
+        param->vui = inputParam->common.out_vui;
+        param->vui.apply_auto(vuiInfo, inputFrame.height);
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitDepth(inputParam));
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        const auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_AUTOLEVELS) {
+        auto filter = std::make_unique<NVEncFilterAutoLevels>();
+        auto param = std::make_shared<NVEncFilterParamAutoLevels>();
+        param->autolevels = inputParam->vpp.autolevels;
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitDepth(inputParam));
+        param->vui = vuiInfo;
+        const auto inputRange = param->vui.colorrange;
+        const auto requestedRange = inputParam->common.out_vui.colorrange;
+        if ((inputRange == RGY_COLORRANGE_UNSPECIFIED || inputRange == RGY_COLORRANGE_AUTO)
+            && (requestedRange == RGY_COLORRANGE_FULL || requestedRange == RGY_COLORRANGE_LIMITED)) {
+            param->vui.colorrange = requestedRange;
+        }
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        const auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
     //stab
     if (vppType == VppType::CL_STAB) {
         unique_ptr<NVEncFilter> filterStab(new NVEncFilterStab());
@@ -5041,6 +5142,26 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         unique_ptr<NVEncFilter> filter(new NVEncFilterHQDering());
         shared_ptr<NVEncFilterParamHQDering> param(new NVEncFilterParamHQDering());
         param->dering = inputParam->vpp.dering;
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = std::dynamic_pointer_cast<NVEncFilterParam>(param);
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    //mosquitonr
+    if (vppType == VppType::CL_MOSQUITONR) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMosquitoNR());
+        shared_ptr<NVEncFilterParamMosquitoNR> param(new NVEncFilterParamMosquitoNR());
+        param->mosquitonr = inputParam->vpp.mosquitonr;
         param->frameIn = inputFrame;
         param->frameOut = inputFrame;
         param->baseFps = m_encFps;
@@ -5465,10 +5586,13 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;
     }
+#endif
     return RGY_ERR_UNSUPPORTED;
 }
 
 bool NVEncCore::VppRffEnabled() {
+    // 診断構成には繰り返しフィールドのフィルタとその型情報がないため、未使用として扱う。
+#if !ENABLE_PROBE_BUILD
     //vpp-rffが使用されているか
     for (auto& vppblock : m_vpFilters) {
         for (auto& filter : vppblock.vppnv) {
@@ -5477,10 +5601,13 @@ bool NVEncCore::VppRffEnabled() {
             }
         }
     }
+#endif
     return false;
 }
 
 bool NVEncCore::VppAfsRffAware() {
+    // 診断構成には自動フィールドシフトのフィルタとその型情報がないため、未使用として扱う。
+#if !ENABLE_PROBE_BUILD
     //vpp-afsのrffが使用されているか
     for (auto& vppblock : m_vpFilters) {
         for (auto& filter : vppblock.vppnv) {
@@ -5492,10 +5619,15 @@ bool NVEncCore::VppAfsRffAware() {
             }
         }
     }
+#endif
     return false;
 }
 
 RGY_ERR NVEncCore::InitSsimFilter(const InEncodeVideoParam *inputParam) {
+#if ENABLE_PROBE_BUILD
+    // 診断では品質比較用の復号や測定を行わない。
+    return inputParam->common.metric.enabled() ? RGY_ERR_UNSUPPORTED : RGY_ERR_NONE;
+#else
     if (inputParam->common.metric.enabled() && m_dev->encoder()) {
         //デコードのほうもチェックしてあげないといけない
         const auto& cuvid_csp = m_dev->cuvid_csp();
@@ -5545,6 +5677,7 @@ RGY_ERR NVEncCore::InitSsimFilter(const InEncodeVideoParam *inputParam) {
         m_videoQualityMetric = std::move(filterSsim);
     }
     return RGY_ERR_NONE;
+#endif
 }
 
 RGY_ERR NVEncCore::CheckDynamicRCParams(std::vector<NVEncRCParam>& dynamicRC) {
@@ -5647,6 +5780,88 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
         return sts;
     }
 
+    if ((sts = rgy_hdr10plus_gen_check(inputParam->common, inputParam->codec_rgy, *m_pLog)) != RGY_ERR_NONE) {
+        return sts;
+    }
+#if ENABLE_PROBE_BUILD
+    if (inputParam->common.hdr10plusGen) {
+        PrintMes(RGY_LOG_ERROR, _T("--dhdr10-gen is not supported by the diagnostic build.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+#endif
+    if (hdr2sdr_is_bt2446a(inputParam->vpp.colorspace.hdr2sdr.tonemap)) {
+        if (inputParam->vpp.libplacebo_tonemapping.enable) {
+            PrintMes(RGY_LOG_ERROR, _T("hdr2sdr=bt2446a and --vpp-libplacebo-tonemapping both tone-map the same frames.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        auto suppressOrReject = [&](std::string &value, const TCHAR *optionName) -> bool {
+            if (value == maxCLLSource) {
+                PrintMes(RGY_LOG_INFO, _T("%s copy is not applied because hdr2sdr=bt2446a writes SDR.\n"), optionName);
+                value.clear();
+                return true;
+            }
+            if (!value.empty()) {
+                PrintMes(RGY_LOG_ERROR, _T("%s conflicts with hdr2sdr=bt2446a SDR output.\n"), optionName);
+                return false;
+            }
+            return true;
+        };
+        if (!suppressOrReject(inputParam->common.maxCll, _T("--max-cll"))) return RGY_ERR_INVALID_PARAM;
+        if (!suppressOrReject(inputParam->common.masterDisplay, _T("--master-display"))) return RGY_ERR_INVALID_PARAM;
+        if (inputParam->common.hdr10plusMetadataCopy) {
+            PrintMes(RGY_LOG_INFO, _T("HDR10+ metadata copy is not applied because hdr2sdr=bt2446a writes SDR.\n"));
+            inputParam->common.hdr10plusMetadataCopy = false;
+            m_hdr10plusMetadataCopy = false;
+        }
+        if (!inputParam->common.dynamicHdr10plusJson.empty()) {
+            PrintMes(RGY_LOG_ERROR, _T("--dhdr10-info conflicts with hdr2sdr=bt2446a SDR output.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        if (inputParam->common.doviRpuMetadataCopy) {
+            PrintMes(RGY_LOG_INFO, _T("Dolby Vision RPU copy is not applied because hdr2sdr=bt2446a writes SDR.\n"));
+            inputParam->common.doviRpuMetadataCopy = false;
+            m_dovirpuMetadataCopy = false;
+        }
+        if (!inputParam->common.doviRpuFile.empty()) {
+            PrintMes(RGY_LOG_ERROR, _T("--dolby-vision-rpu conflicts with hdr2sdr=bt2446a SDR output.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        if (inputParam->common.doviProfile == RGY_DOVI_PROFILE_COPY) {
+            PrintMes(RGY_LOG_INFO, _T("Dolby Vision profile copy is not applied because hdr2sdr=bt2446a writes SDR.\n"));
+            inputParam->common.doviProfile = RGY_DOVI_PROFILE_UNSET;
+            m_doviProfile = RGY_DOVI_PROFILE_UNSET;
+        } else if (inputParam->common.doviProfile != RGY_DOVI_PROFILE_UNSET) {
+            PrintMes(RGY_LOG_ERROR, _T("--dolby-vision-profile conflicts with hdr2sdr=bt2446a SDR output.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        if (inputParam->common.atcSei != RGY_TRANSFER_UNKNOWN) {
+            PrintMes(RGY_LOG_ERROR, _T("--atc-sei conflicts with hdr2sdr=bt2446a SDR output.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        auto forceBt709 = [&](int value, int bt709, int unspecified, int unknown, const TCHAR *optionName) -> int {
+            if (value == unspecified || value == unknown || value == COLOR_VALUE_AUTO || value == COLOR_VALUE_AUTO_RESOLUTION) {
+                if (value == COLOR_VALUE_AUTO_RESOLUTION) {
+                    PrintMes(RGY_LOG_INFO, _T("%s auto_res is set to bt709 because hdr2sdr=bt2446a writes BT.709.\n"), optionName);
+                }
+                return bt709;
+            }
+            if (value != bt709) {
+                PrintMes(RGY_LOG_ERROR, _T("%s must be bt709 when using hdr2sdr=bt2446a.\n"), optionName);
+                return -2;
+            }
+            return value;
+        };
+        const int matrix = forceBt709(inputParam->common.out_vui.matrix, RGY_MATRIX_BT709, RGY_MATRIX_UNSPECIFIED, RGY_MATRIX_UNSPECIFIED, _T("--colormatrix"));
+        const int colorprim = forceBt709(inputParam->common.out_vui.colorprim, RGY_PRIM_BT709, RGY_PRIM_UNSPECIFIED, RGY_PRIM_UNKNOWN, _T("--colorprim"));
+        const int transfer = forceBt709(inputParam->common.out_vui.transfer, RGY_TRANSFER_BT709, RGY_TRANSFER_UNSPECIFIED, RGY_TRANSFER_UNKNOWN, _T("--transfer"));
+        if (matrix < 0 || colorprim < 0 || transfer < 0) {
+            return RGY_ERR_INVALID_PARAM;
+        }
+        inputParam->common.out_vui.matrix = (CspMatrix)matrix;
+        inputParam->common.out_vui.colorprim = (CspColorprim)colorprim;
+        inputParam->common.out_vui.transfer = (CspTransfer)transfer;
+    }
+
 #if ENABLE_VULKAN
     if (inputParam->ctrl.enableVulkan == RGYParamInitVulkan::TargetVendor) {
         setenv("VK_LOADER_DRIVERS_SELECT", "*nvidia*", 1);
@@ -5654,6 +5869,7 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
 #endif // ENABLE_VULKAN
 
     //m_pDeviceを初期化
+    RGY_PROBE(rgy_probe::event("load_library"));
     if (!check_if_nvcuda_dll_available()) {
         PrintMes(RGY_LOG_ERROR,
             FOR_AUO ? _T("CUDAが使用できないため、NVEncによるエンコードが行えません。(check_if_nvcuda_dll_available)\n") : _T("CUDA not available.\n"));
@@ -5672,7 +5888,8 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
 
     //入力などにも渡すため、まずはインスタンスを作っておく必要がある
     m_pPerfMonitor = std::make_unique<CPerfMonitor>();
- #if ENABLE_PERF_COUNTER
+ // 診断の初期化失敗時に、計測用のバックグラウンド処理の終了待ちで応答を遅らせない。
+ #if ENABLE_PERF_COUNTER && !ENABLE_PROBE_BUILD
     if (inputParam->ctrl.parallelEnc.isChild()) {
         // 子スレッドの場合はパフォーマンスカウンタは親と共有するので初期化不要
         m_pPerfMonitor->setCounter(inputParam->ctrl.parallelEnc.sendData->perfCounter);
@@ -5750,8 +5967,10 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
         deviceInfoCache->setDeviceInfos(devInfo);
         deviceInfoCache->setDecCodecCsp(devInfo, HWDecCodecCsp);
         deviceInfoCache->setEncFeatures(devInfo, getDevEncFeatures());
+#if !ENABLE_PROBE_BUILD
         deviceInfoCache->saveCacheFile();
         PrintMes(RGY_LOG_DEBUG, _T("HW dec codec csp support saved to cache file.\n"));
+#endif
     }
 
     //入力ファイルを開き、入力情報も取得
@@ -5940,6 +6159,7 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
             }
         }
     }
+    RGY_PROBE(rgy_probe::event("encoder_init"));
     const auto setInputParamStart = std::chrono::steady_clock::now();
     if ((sts = SetInputParam(inputParam)) != RGY_ERR_NONE) {
         return sts;
@@ -6092,7 +6312,7 @@ RGY_ERR NVEncCore::initPipeline(const InEncodeVideoParam *prm) {
         const auto inputFrameInfo = m_pFileReader->GetInputFrameInfo();
         const auto inputFpsTimebase = rgy_rational<int>((int)inputFrameInfo.fpsD, (int)inputFrameInfo.fpsN);
         const auto srcTimebase = (m_pFileReader->getInputTimebase().n() > 0 && m_pFileReader->getInputTimebase().is_valid()) ? m_pFileReader->getInputTimebase() : inputFpsTimebase;
-        if (m_trimParam.list.size() > 0 || prm->common.seekToSec > 0.0f) {
+        if (m_trimParam.list.size() > 0 || prm->common.seekToSec > 0.0f || m_pFileReader->previewWindowEnabled()) {
             m_pipelineTasks.push_back(std::make_unique<PipelineTaskTrim>(m_dev.get(), m_trimParam, m_pFileReader.get(), m_parallelEnc.get(),
                 srcTimebase, m_outputTimebase, 0, prm->ctrl.threadParams.get(RGYThreadType::MAIN), m_pLog));
             taskTrim = dynamic_cast<PipelineTaskTrim *>(m_pipelineTasks.back().get());
@@ -6165,10 +6385,11 @@ RGY_ERR NVEncCore::initPipeline(const InEncodeVideoParam *prm) {
     }
 #endif
     if (m_dev->encoder()) {
+        const bool enableEncodeThread = prm->nvencThread < 0 ? !prm->ctrl.lowLatency : prm->nvencThread != 0;
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskNVEncode>(m_dev.get(), m_encRunCtx.get(),
             codec_guid_enc_to_rgy(m_stCodecGUID), m_uEncWidth, m_uEncHeight, GetEncoderCSP(prm), GetEncoderBitDepth(prm), picstruct_enc_to_rgy(m_stPicStruct),
             m_stEncConfig, m_stCreateEncodeParams, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(),
-            m_dynamicRC, m_keyFile, m_keyOnChapter, m_Chapters, 1, prm->ctrl.threadParams.get(RGYThreadType::ENC), m_pLog));
+            m_dynamicRC, m_keyFile, m_keyOnChapter, m_Chapters, prm->ctrl.lowLatency, enableEncodeThread, prm->ctrl.lowLatency ? 0 : 1, prm->ctrl.threadParams.get(RGYThreadType::ENC), m_pLog));
         auto taskEnc = dynamic_cast<PipelineTaskNVEncode *>(m_pipelineTasks.back().get());
         if (taskLastCudaVpp) {
             taskLastCudaVpp->setEncodeTask(taskEnc);
@@ -6248,7 +6469,11 @@ RGY_ERR NVEncCore::allocatePiplelineFrames(const InEncodeVideoParam *prm) {
                 PrintMes(RGY_LOG_ERROR, _T("AllocFrames: invalid pipeline: cannot get request from either t0 or t1!\n"));
                 return RGY_ERR_UNSUPPORTED;
             }
-            const int requestNumFrames = m_encodeBufferCount + t0RequestNumFrame + t1RequestNumFrame + asyncdepth + 1;
+            // KFMのバースト用にフルHD・8bitで16枚分を上限とし、高解像度では追加VRAMを抑える。
+            const int64_t frameSize = (int64_t)m_uEncWidth * m_uEncHeight * (GetEncoderBitDepth(prm) > 8 ? 2 : 1);
+            const int encodeThreadExtra = (prm->nvencThread != 0 && prm->vpp.kfm.enable && !prm->ctrl.lowLatency)
+                ? (int)std::min<int64_t>(16, 16LL * 1920 * 1080 / std::max<int64_t>(1, frameSize)) : 0;
+            const int requestNumFrames = m_encodeBufferCount + t0RequestNumFrame + t1RequestNumFrame + asyncdepth + 1 + encodeThreadExtra;
             const auto allocStart = std::chrono::steady_clock::now();
             auto sts = m_encRunCtx->allocEncodeBuffer(m_uEncWidth, m_uEncHeight, GetEncBufferFormat(prm), m_stPicStruct, rgy_csp_has_alpha(prm->outputCsp), requestNumFrames);
             if (sts != RGY_ERR_NONE) {
@@ -6294,6 +6519,7 @@ RGY_ERR NVEncCore::allocatePiplelineFrames(const InEncodeVideoParam *prm) {
 }
 
 RGY_ERR NVEncCore::Encode() {
+    RGY_PROBE(rgy_probe::event("encode"));
     PrintMes(RGY_LOG_DEBUG, _T("Encode Thread: RunEncode2...\n"));
     if (m_pipelineTasks.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("Failed to create pipeline: size = 0.\n"));
@@ -6304,9 +6530,9 @@ RGY_ERR NVEncCore::Encode() {
     TCHAR handleEvent[256];
     _stprintf_s(handleEvent, NVENCC_ABORT_EVENT, GetCurrentProcessId());
     auto heAbort = std::unique_ptr<std::remove_pointer<HANDLE>::type, handle_deleter>((HANDLE)CreateEvent(nullptr, TRUE, FALSE, handleEvent));
-    auto checkAbort = [pabort = m_pAbortByUser, &heAbort]() { return ((pabort != nullptr && *pabort) || WaitForSingleObject(heAbort.get(), 0) == WAIT_OBJECT_0) ? true : false; };
+    auto checkAbort = [pabort = m_pAbortByUser, previewAbort = m_pPreviewAbort, &heAbort]() { return ((previewAbort && previewAbort->load()) || (pabort != nullptr && *pabort) || WaitForSingleObject(heAbort.get(), 0) == WAIT_OBJECT_0) ? true : false; };
 #else
-    auto checkAbort = [pabort = m_pAbortByUser]() { return  (pabort != nullptr && *pabort); };
+    auto checkAbort = [pabort = m_pAbortByUser, previewAbort = m_pPreviewAbort]() { return (previewAbort && previewAbort->load()) || (pabort != nullptr && *pabort); };
 #endif
     m_pStatus->SetStart();
 
@@ -6369,8 +6595,9 @@ RGY_ERR NVEncCore::Encode() {
     int64_t eofDrainWriteMsTotal = 0;
     int64_t eofDrainWriteMsMax = 0;
     {
-        auto checkContinue = [&checkAbort](RGY_ERR& err) {
-            if (checkAbort() || stdInAbort()) { err = RGY_ERR_ABORTED; return false; }
+        auto checkContinue = [&checkAbort, this](RGY_ERR& err) {
+            // 常駐時の標準入力は要求受信スレッドだけが読む。
+            if (checkAbort() || (!m_pPreviewAbort && stdInAbort())) { err = RGY_ERR_ABORTED; return false; }
             return err >= RGY_ERR_NONE || err == RGY_ERR_MORE_DATA || err == RGY_ERR_MORE_SURFACE;
         };
         while (checkContinue(err)) {
@@ -6467,6 +6694,7 @@ RGY_ERR NVEncCore::Encode() {
     // flush
     PrintMes(RGY_LOG_DEBUG, _T("Flushing start....\n"));
     if (err == RGY_ERR_MORE_BITSTREAM) { // 読み込みの完了を示すフラグ
+        RGY_PROBE(rgy_probe::event("drain"));
         err = RGY_ERR_NONE;
         int flushOutputWrites = 0;
         int64_t flushOutputWriteMsTotal = 0;
@@ -6525,7 +6753,9 @@ RGY_ERR NVEncCore::Encode() {
                     if (stopwatchOutput) stopwatchOutput->add(0, 0);
                 }
             }
-            if (flushFailed) {
+            // while条件での中断も外側へ伝え、次反復でerrを初期化しない。
+            // 進捗なしのままflush用の空作業を追加し続けるのを防ぐ。
+            if (flushFailed || err == RGY_ERR_ABORTED) {
                 break;
             }
             if (dataqueue.empty()) {
@@ -7000,13 +7230,18 @@ NVENCSTATUS NVEncCore::Encode() {
             }
         }
         PrintMes(RGY_LOG_TRACE, _T("check_pts(%d): nOutEstimatedPts %lld, outPtsSource %lld, outDuration %d\n"), pInputFrame->getFrameInfo().inputFrameId, nOutEstimatedPts, outPtsSource, outDuration);
-        if (nOutFirstPts == AV_NOPTS_VALUE) {
+        const bool firstInputPts = nOutFirstPts == AV_NOPTS_VALUE;
+        if (firstInputPts) {
             nOutFirstPts = outPtsSource; //最初のpts
             PrintMes(RGY_LOG_TRACE, _T("check_pts: nOutFirstPts %lld\n"), outPtsSource);
         }
         //最初のptsを0に修正
         if (!m_timestampPassThrough) {
             outPtsSource -= nOutFirstPts;
+        }
+        if (firstInputPts && (vpp_rff || vpp_afs_rff_aware)) {
+            // 初回の入力原点をgapと誤認しないよう、正規化後の入力と同じ時計から推定を始める。
+            nOutEstimatedPts = outPtsSource;
         }
         if (outPtsSource < 0) {
             PrintMes(RGY_LOG_WARN, _T("check_pts: Invalid timestamp calculated from input frame #%d: timestamp %lld (-%lld), timebase %d/%d.\n"),
@@ -7189,7 +7424,7 @@ NVENCSTATUS NVEncCore::Encode() {
 
                 NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
                 int nOutFrames = 0;
-                RGYFrameInfo *outInfo[16] = { 0 };
+                RGYFrameInfo *outInfo[NVEncFilter::MAX_OUTPUT_FRAMES] = { 0 };
                 auto sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, cudaStreamDefault);
                 if (sts_filter != RGY_ERR_NONE) {
                     PrintMes(RGY_LOG_ERROR, _T("Error while running filter \"%s\".\n"), m_vpFilters[ifilter]->name().c_str());

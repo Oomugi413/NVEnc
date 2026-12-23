@@ -52,6 +52,10 @@
 
 static constexpr int RTGMC_SEARCH_PREFILTER_BLOCK_X = 16;
 static constexpr int RTGMC_SEARCH_PREFILTER_BLOCK_Y = 16;
+static inline int rtgmcScenePixels(const RGYFrameInfo &cur) {
+    return RGY_CSP_BIT_DEPTH[cur.csp] <= 8 ? 4 : 1;
+}
+
 static constexpr bool RTGMC_SEARCH_PREFILTER_USE_SEARCH_REFINE1_CHAIN = true;
 static constexpr int RTGMC_SEARCH_PREFILTER_PIXEL_MAX_8 = 255;
 static constexpr int RTGMC_SEARCH_PREFILTER_PIXEL_MAX_16 = 65535;
@@ -67,7 +71,7 @@ static constexpr float RTGMC_SEARCH_REFINE2_GAUSS_W3 = 0.065223776f;
 static constexpr float RTGMC_SEARCH_REFINE2_GAUSS_W4 = 0.024685025f;
 
 struct NVEncRtgmcSearchPrefilterLaunchFuncs {
-    RGY_ERR (*scenechange)(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, cudaStream_t);
+    RGY_ERR (*scenechange)(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
     RGY_ERR (*refine2Tile)(const RGYFrameInfo&, const RGYFrameInfo&, int, cudaStream_t);
     RGY_ERR (*edgeSoftenedSearch)(const RGYFrameInfo&, const RGYFrameInfo&, cudaStream_t);
     RGY_ERR (*searchSmoothed3x3)(const RGYFrameInfo&, const RGYFrameInfo&, cudaStream_t);
@@ -83,8 +87,8 @@ const NVEncRtgmcSearchPrefilterLaunchFuncs *getNVEncRtgmcSearchPrefilterU16TR0()
 const NVEncRtgmcSearchPrefilterLaunchFuncs *getNVEncRtgmcSearchPrefilterU16TRP();
 
 RGY_ERR launchRtgmcSearchPrefilterScenechangeReduce(uint32_t *state, int groupCount, uint64_t sceneThreshold, int smoothRadius, cudaStream_t stream);
-RGY_ERR launchRtgmcSearchPrefilterScenechangeU8(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, cudaStream_t);
-RGY_ERR launchRtgmcSearchPrefilterScenechangeU16(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, cudaStream_t);
+RGY_ERR launchRtgmcSearchPrefilterScenechangeU8(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
+RGY_ERR launchRtgmcSearchPrefilterScenechangeU16(const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, const RGYFrameInfo&, uint32_t *, int, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterRefine2TileU8(const RGYFrameInfo&, const RGYFrameInfo&, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterRefine2TileU16(const RGYFrameInfo&, const RGYFrameInfo&, int, cudaStream_t);
 RGY_ERR launchRtgmcSearchPrefilterEdgeSoftenedSearchU8(const RGYFrameInfo&, const RGYFrameInfo&, cudaStream_t);
@@ -376,6 +380,22 @@ __device__ int rtgmc_search_prefilter_search_smoothed3x3_value(
     if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
         return rtgmc_search_prefilter_pixel_load<TypePixel>(src, pitch, width, height, x, y);
     }
+    if constexpr (sizeof(TypePixel) == 1) {
+        const int alignedX = (x - 1) & ~3;
+        if ((((uintptr_t)src | (uintptr_t)pitch) & 3) == 0 && alignedX + 8 <= pitch) {
+            // 可視域の3画素を、行内に収まる整列wordから元の順序で取り出す。
+            uint32_t rows[3];
+            #pragma unroll
+            for (int dy = 0; dy < 3; dy++) {
+                const uint32_t *row = (const uint32_t *)(src + (y + dy - 1) * pitch + alignedX);
+                rows[dy] = __funnelshift_r(row[0], row[1], ((x - 1) & 3) * 8);
+            }
+            return rtgmc_search_prefilter_blur3x3_weighted(
+                rows[0] & 255, (rows[0] >> 8) & 255, (rows[0] >> 16) & 255,
+                rows[1] & 255, (rows[1] >> 8) & 255, (rows[1] >> 16) & 255,
+                rows[2] & 255, (rows[2] >> 8) & 255, (rows[2] >> 16) & 255);
+        }
+    }
     const int p00 = rtgmc_search_prefilter_pixel_load<TypePixel>(src, pitch, width, height, x - 1, y - 1);
     const int p10 = rtgmc_search_prefilter_pixel_load<TypePixel>(src, pitch, width, height, x,     y - 1);
     const int p20 = rtgmc_search_prefilter_pixel_load<TypePixel>(src, pitch, width, height, x + 1, y - 1);
@@ -443,45 +463,54 @@ __device__ __forceinline__ int rtgmc_search_prefilter_to_full_range(const int va
     return value;
 }
 
-template<typename TypePixel>
+template<typename TypePixel, bool farFrames>
 __global__ void kernel_rtgmc_search_prefilter_scenechange_cuda(
     const uint8_t *prev2, const uint8_t *prev, const uint8_t *cur, const uint8_t *next, const uint8_t *next2,
     const int src_pitch, uint32_t *partial, const int groupCount, const int width, const int height) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int pixels = sizeof(TypePixel) == 1 ? 4 : 1;
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * pixels;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int lid = threadIdx.y * RTGMC_SEARCH_PREFILTER_BLOCK_X + threadIdx.x;
+    const int lane = lid & 31, warp = lid >> 5;
+    constexpr int warpCount = (RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y + 31) / 32;
     const int groupIndex = blockIdx.y * gridDim.x + blockIdx.x;
-    __shared__ uint32_t sadPrev[RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y];
-    __shared__ uint32_t sadNext[RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y];
-    __shared__ uint32_t sadPrev2[RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y];
-    __shared__ uint32_t sadNext2[RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y];
-    uint32_t diffPrev = 0, diffNext = 0, diffPrev2 = 0, diffNext2 = 0;
+    __shared__ uint32_t sums[farFrames ? 4 : 2][warpCount];
+    uint32_t diff[4] = {};
     if (x < width && y < height) {
-        const int value = rtgmc_search_prefilter_pixel_load<TypePixel>(cur, src_pitch, width, height, x, y);
-        diffPrev = (uint32_t)abs(value - rtgmc_search_prefilter_pixel_load<TypePixel>(prev, src_pitch, width, height, x, y));
-        diffNext = (uint32_t)abs(value - rtgmc_search_prefilter_pixel_load<TypePixel>(next, src_pitch, width, height, x, y));
-        diffPrev2 = (uint32_t)abs(value - rtgmc_search_prefilter_pixel_load<TypePixel>(prev2, src_pitch, width, height, x, y));
-        diffNext2 = (uint32_t)abs(value - rtgmc_search_prefilter_pixel_load<TypePixel>(next2, src_pitch, width, height, x, y));
-    }
-    sadPrev[lid] = diffPrev;
-    sadNext[lid] = diffNext;
-    sadPrev2[lid] = diffPrev2;
-    sadNext2[lid] = diffNext2;
-    __syncthreads();
-    for (int stride = (RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y) >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) {
-            sadPrev[lid] += sadPrev[lid + stride];
-            sadNext[lid] += sadNext[lid + stride];
-            sadPrev2[lid] += sadPrev2[lid + stride];
-            sadNext2[lid] += sadNext2[lid + stride];
+        const auto sad = [&](const uint8_t *ref) {
+            const auto a = cur + y * src_pitch;
+            const auto b = ref + y * src_pitch;
+            if constexpr (pixels == 4) {
+                if (x + 3 < width && (((uintptr_t)a | (uintptr_t)b) & 3) == 0) {
+                    return __vsadu4(*(const uint32_t *)(a + x), *(const uint32_t *)(b + x));
+                }
+            }
+            uint32_t sum = 0;
+            for (int i = x; i < min(x + pixels, width); i++) {
+                sum += abs((int)((const TypePixel *)a)[i] - (int)((const TypePixel *)b)[i]);
+            }
+            return sum;
+        };
+        diff[0] = sad(prev);
+        diff[1] = sad(next);
+        if constexpr (farFrames) {
+            diff[2] = sad(prev2);
+            diff[3] = sad(next2);
         }
-        __syncthreads();
     }
-    if (lid == 0 && groupIndex < groupCount) {
-        partial[4 + groupIndex + groupCount * 0] = sadPrev[0];
-        partial[4 + groupIndex + groupCount * 1] = sadNext[0];
-        partial[4 + groupIndex + groupCount * 2] = sadPrev2[0];
-        partial[4 + groupIndex + groupCount * 3] = sadNext2[0];
+    #pragma unroll
+    for (int d = 0; d < (farFrames ? 4 : 2); d++) {
+        for (int offset = 16; offset > 0; offset >>= 1) diff[d] += __shfl_down_sync(0xffffffff, diff[d], offset);
+        if (lane == 0) sums[d][warp] = diff[d];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (int d = 0; d < (farFrames ? 4 : 2); d++) {
+            uint32_t sum = lane < warpCount ? sums[d][lane] : 0;
+            for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
+            if (lane == 0 && groupIndex < groupCount) partial[4 + groupIndex + groupCount * d] = sum;
+        }
     }
 }
 
@@ -617,6 +646,26 @@ __device__ __forceinline__ int rtgmc_search_prefilter_repair_stage_value(
         return value;
     }
     return center;
+}
+
+// 修復用の差分が不要なときは、時間方向の平滑化結果を直接出力する。
+template<typename TypePixel>
+__global__ void kernel_rtgmc_search_prefilter_temporal_direct(
+    const uint8_t *prev2, const uint8_t *prev, const uint8_t *cur,
+    const uint8_t *next, const uint8_t *next2, const int srcPitch,
+    uint8_t *dst, const int dstPitch, const int width, const int height, const int tr0, const uint32_t *sceneFlags) {
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    rtgmc_search_prefilter_apply_scene_flags<-1>(prev2, prev, cur, next, next2, sceneFlags, tr0);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if (x + i < width) {
+            const int value = rtgmc_search_prefilter_temporal_candidate_value<TypePixel, -1>(
+                prev2, prev, cur, next, next2, srcPitch, width, height, x + i, y, tr0);
+            rtgmc_search_prefilter_pixel_store<TypePixel>(dst, dstPitch, x + i, y, value);
+        }
+    }
 }
 
 template<typename TypePixel>
@@ -956,16 +1005,18 @@ __global__ void kernel_rtgmc_search_prefilter_half_resolution_upsample_cuda(
 template<typename TypePixel>
 __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
     const uint8_t *motionGuide, const int pitch, uint8_t *dst, const int width, const int height, const int fullRangeMode) {
+    // 32x8スレッドで32x16画素を処理し、隣接する2行の縦9タップ窓を共有する。
+    constexpr int tileX = 32, tileY = 16;
     const int lx = threadIdx.x;
     const int ly = threadIdx.y;
-    const int localIndex = ly * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx;
-    const int localCount = RTGMC_SEARCH_PREFILTER_BLOCK_X * RTGMC_SEARCH_PREFILTER_BLOCK_Y;
-    const int tileW = RTGMC_SEARCH_PREFILTER_BLOCK_X + 8;
-    const int tileH = RTGMC_SEARCH_PREFILTER_BLOCK_Y + 8;
-    const int groupX = blockIdx.x * RTGMC_SEARCH_PREFILTER_BLOCK_X;
-    const int groupY = blockIdx.y * RTGMC_SEARCH_PREFILTER_BLOCK_Y;
-    __shared__ int smoothTile[(RTGMC_SEARCH_PREFILTER_BLOCK_X + 8) * (RTGMC_SEARCH_PREFILTER_BLOCK_Y + 8)];
-    __shared__ float gaussHTile[(RTGMC_SEARCH_PREFILTER_BLOCK_Y + 8) * RTGMC_SEARCH_PREFILTER_BLOCK_X];
+    const int localIndex = ly * tileX + lx;
+    const int localCount = tileX * (tileY / 2);
+    const int tileW = tileX + 8;
+    const int tileH = tileY + 8;
+    const int groupX = blockIdx.x * tileX;
+    const int groupY = blockIdx.y * tileY;
+    __shared__ int smoothTile[(tileX + 8) * (tileY + 8)];
+    __shared__ float gaussHTile[(tileY + 8) * (tileX + 1)];
     for (int i = localIndex; i < tileW * tileH; i += localCount) {
         const int tx = i % tileW;
         const int ty = i / tileW;
@@ -974,9 +1025,9 @@ __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
         smoothTile[i] = rtgmc_search_prefilter_search_smoothed3x3_value<TypePixel>(motionGuide, pitch, width, height, sx, sy);
     }
     __syncthreads();
-    for (int i = localIndex; i < tileH * RTGMC_SEARCH_PREFILTER_BLOCK_X; i += localCount) {
-        const int hx = i % RTGMC_SEARCH_PREFILTER_BLOCK_X;
-        const int hy = i / RTGMC_SEARCH_PREFILTER_BLOCK_X;
+    for (int i = localIndex; i < tileH * tileX; i += localCount) {
+        const int hx = i % tileX;
+        const int hy = i / tileX;
         const int base = hy * tileW + hx;
         const float value =
             (float)smoothTile[base + 0] * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
@@ -988,29 +1039,31 @@ __global__ void kernel_rtgmc_search_prefilter_refine2_tile_cuda(
             (float)smoothTile[base + 6] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
             (float)smoothTile[base + 7] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
             (float)smoothTile[base + 8] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
-        gaussHTile[i] = value;
+        gaussHTile[hy * (tileX + 1) + hx] = value;
     }
     __syncthreads();
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= width || y >= height) {
-        return;
+    const int x = groupX + lx;
+    if (x >= width) return;
+    #pragma unroll
+    for (int row = 2 * ly; row < 2 * ly + 2; row++) {
+        const int y = groupY + row;
+        if (y >= height) break;
+        const float blur =
+            gaussHTile[(row + 0) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+            gaussHTile[(row + 1) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+            gaussHTile[(row + 2) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+            gaussHTile[(row + 3) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+            gaussHTile[(row + 4) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+            gaussHTile[(row + 5) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+            gaussHTile[(row + 6) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+            gaussHTile[(row + 7) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+            gaussHTile[(row + 8) * (tileX + 1) + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+        const int spatialGuideValue = (int)(rtgmc_search_prefilter_clamp_float(blur, 0.0f, (float)rtgmc_search_prefilter_pixel_max<TypePixel>()) + 0.5f);
+        const int motionGuideValue = rtgmc_search_prefilter_pixel_load<TypePixel>(motionGuide, pitch, width, height, x, y);
+        int value = rtgmc_search_prefilter_motion_guide_blend_value<TypePixel>(spatialGuideValue, motionGuideValue);
+        value = rtgmc_search_prefilter_to_full_range<TypePixel>(value, fullRangeMode);
+        rtgmc_search_prefilter_pixel_store<TypePixel>(dst, pitch, x, y, value);
     }
-    const float blur =
-        gaussHTile[(ly + 0) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
-        gaussHTile[(ly + 1) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
-        gaussHTile[(ly + 2) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
-        gaussHTile[(ly + 3) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
-        gaussHTile[(ly + 4) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
-        gaussHTile[(ly + 5) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
-        gaussHTile[(ly + 6) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
-        gaussHTile[(ly + 7) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
-        gaussHTile[(ly + 8) * RTGMC_SEARCH_PREFILTER_BLOCK_X + lx] * RTGMC_SEARCH_REFINE2_GAUSS_W4;
-    const int spatialGuideValue = (int)(rtgmc_search_prefilter_clamp_float(blur, 0.0f, (float)rtgmc_search_prefilter_pixel_max<TypePixel>()) + 0.5f);
-    const int motionGuideValue = rtgmc_search_prefilter_pixel_load<TypePixel>(motionGuide, pitch, width, height, x, y);
-    int value = rtgmc_search_prefilter_motion_guide_blend_value<TypePixel>(spatialGuideValue, motionGuideValue);
-    value = rtgmc_search_prefilter_to_full_range<TypePixel>(value, fullRangeMode);
-    rtgmc_search_prefilter_pixel_store<TypePixel>(dst, pitch, x, y, value);
 }
 
 template<typename TypePixel>
@@ -1062,19 +1115,22 @@ static dim3 rtgmcSearchPrefilterGrid(const RGYFrameInfo &frame) {
 template<typename TypePixel>
 static RGY_ERR launchRtgmcSearchPrefilterScenechangeTyped(
     const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2,
-    uint32_t *partial, const int groupCount, cudaStream_t stream) {
+    uint32_t *partial, const int groupCount, const int smoothRadius, cudaStream_t stream) {
     const auto block = rtgmcSearchPrefilterBlock();
-    const auto grid = rtgmcSearchPrefilterGrid(cur);
-    kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel><<<grid, block, 0, stream>>>(
-        prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
+    const dim3 grid(divCeil(cur.width, block.x * rtgmcScenePixels(cur)), divCeil(cur.height, block.y));
+    if (smoothRadius >= 2) {
+        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, true><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
+    } else {
+        kernel_rtgmc_search_prefilter_scenechange_cuda<TypePixel, false><<<grid, block, 0, stream>>>(prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0], partial, groupCount, cur.width, cur.height);
+    }
     return err_to_rgy(cudaGetLastError());
 }
 
 template<typename TypePixel>
 static RGY_ERR launchRtgmcSearchPrefilterRefine2TileTyped(
     const RGYFrameInfo &motionGuide, const RGYFrameInfo &dst, const int fullRangeMode, cudaStream_t stream) {
-    const auto block = rtgmcSearchPrefilterBlock();
-    const auto grid = rtgmcSearchPrefilterGrid(dst);
+    const dim3 block(32, 8);
+    const dim3 grid(divCeil(dst.width, block.x), divCeil(dst.height, block.y * 2));
     kernel_rtgmc_search_prefilter_refine2_tile_cuda<TypePixel><<<grid, block, 0, stream>>>(
         motionGuide.ptr[0], motionGuide.pitch[0], dst.ptr[0], dst.width, dst.height, fullRangeMode);
     return err_to_rgy(cudaGetLastError());
@@ -1145,6 +1201,14 @@ static RGY_ERR launchRtgmcSearchPrefilterHalfResolutionUpsampleTyped(
 
 template<typename TypePixel>
 static RGY_ERR launchRtgmcSearchPrefilterRepairTemporalTyped(const RGYFrameInfo &prev2, const RGYFrameInfo &prev, const RGYFrameInfo &cur, const RGYFrameInfo &next, const RGYFrameInfo &next2, const RGYFrameInfo &tc, const RGYFrameInfo &delta, int tr0, const uint32_t *sceneFlags, cudaStream_t stream) {
+    if (!delta.ptr[0]) {
+        const dim3 block(32, 8);
+        const dim3 grid(divCeil(cur.width, 4 * block.x), divCeil(cur.height, block.y));
+        kernel_rtgmc_search_prefilter_temporal_direct<TypePixel><<<grid, block, 0, stream>>>(
+            prev2.ptr[0], prev.ptr[0], cur.ptr[0], next.ptr[0], next2.ptr[0], cur.pitch[0],
+            tc.ptr[0], tc.pitch[0], cur.width, cur.height, tr0, sceneFlags);
+        return err_to_rgy(cudaGetLastError());
+    }
     if (tc.pitch[0] != delta.pitch[0]) return RGY_ERR_INVALID_PARAM;
     const auto block = rtgmcSearchPrefilterBlock();
     const auto grid = rtgmcSearchPrefilterGrid(cur);

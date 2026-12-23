@@ -41,8 +41,15 @@ static __device__ __forceinline__ int nnedi_clamp_int(const int v, const int lo,
     return min(max(v, lo), hi);
 }
 
-static __device__ __forceinline__ float nnedi_expf_device(const float f) {
-    return __expf(min(f, 88.0f));
+// expの引数を88に制限しても、複数の重みの加算や正規化直前の5倍でFP32があふれる。
+// Elliottの絶対値は1以下なので、最大256ニューロンでも5×256×exp(88)/1024 < FLT_MAX。
+// 加算前に分子と分母を同じ2のべき乗で縮小し、通常時の演算順と丸めを保つ。
+static constexpr float NNEDI_VOTE_SCALE = 1.0f / 1024.0f;
+// 重みの合計が小さいときに平均値を使う判定も、縮小前と同じ条件にする。
+static constexpr float NNEDI_VOTE_THRESHOLD = 1.0e-10f * NNEDI_VOTE_SCALE;
+
+static __device__ __forceinline__ float nnedi_vote_weight_device(const float logit) {
+    return __expf(min(logit, 88.0f)) * NNEDI_VOTE_SCALE;
 }
 
 static __device__ __forceinline__ int nnedi_round_to_pixel_match_device(const float value) {
@@ -205,20 +212,35 @@ static __device__ __forceinline__ float2 nnedi_predictor_lane_vote_device(
     const float2 *neuronBiasPtr = weightsBias + q * NNS + tx;
     for (int neuronGroup = 0; neuronGroup < PRED_GROUPS; neuronGroup++) {
         const float2 *sampleWeights = neuronBlockWeights + tx;
-        const Type *patchPtr = patch;
         float2 weightedPatchSums = make_float2(0.0f, 0.0f);
-        for (int sampleIndex = 0; sampleIndex < PRED_K; sampleIndex++) {
-            const int patchPixelValue = (int)(*patchPtr);
-            weightedPatchSums.x = fmaf((float)patchPixelValue, sampleWeights->x, weightedPatchSums.x);
-            weightedPatchSums.y = fmaf((float)patchPixelValue, sampleWeights->y, weightedPatchSums.y);
-            patchPtr++;
-            sampleWeights += LOCAL_X;
+        if constexpr (sizeof(Type) == 1 && PRED_K % 4 == 0) {
+            // 整列済みsharedから4画素をまとめて読み、FMAは元の画素順で行う。
+            const uint32_t *patchWords = reinterpret_cast<const uint32_t *>(patch);
+            for (int sampleIndex = 0; sampleIndex < PRED_K; sampleIndex += 4) {
+                const uint32_t pixels = patchWords[sampleIndex / 4];
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const int patchPixelValue = (int)((pixels >> (i * 8)) & 0xffu);
+                    weightedPatchSums.x = fmaf((float)patchPixelValue, sampleWeights->x, weightedPatchSums.x);
+                    weightedPatchSums.y = fmaf((float)patchPixelValue, sampleWeights->y, weightedPatchSums.y);
+                    sampleWeights += LOCAL_X;
+                }
+            }
+        } else {
+            const Type *patchPtr = patch;
+            for (int sampleIndex = 0; sampleIndex < PRED_K; sampleIndex++) {
+                const int patchPixelValue = (int)(*patchPtr);
+                weightedPatchSums.x = fmaf((float)patchPixelValue, sampleWeights->x, weightedPatchSums.x);
+                weightedPatchSums.y = fmaf((float)patchPixelValue, sampleWeights->y, weightedPatchSums.y);
+                patchPtr++;
+                sampleWeights += LOCAL_X;
+            }
         }
 
         const float2 neuronBias = *neuronBiasPtr;
         const float softmaxLogit = fmaf(weightedPatchSums.x, invvar, neuronBias.x);
         const float elliottInput = fmaf(weightedPatchSums.y, invvar, neuronBias.y);
-        const float softmaxVoteWeight = nnedi_expf_device(softmaxLogit);
+        const float softmaxVoteWeight = nnedi_vote_weight_device(softmaxLogit);
         weightedElliottVoteSum += softmaxVoteWeight * (elliottInput / (1.0f + fabsf(elliottInput)));
         softmaxVoteWeightSum += softmaxVoteWeight;
         neuronBlockWeights += PRED_BLOCK_FLOAT2_COUNT;
@@ -243,7 +265,7 @@ static __device__ __forceinline__ float nnedi_predictor_merge_votes_device(
         weightedElliottVoteSum += weightedElliottVoteParts[partBase + i];
         softmaxVoteWeightSum += softmaxVoteWeightParts[partBase + i];
     }
-    if (softmaxVoteWeightSum > 1.0e-10f) {
+    if (softmaxVoteWeightSum > NNEDI_VOTE_THRESHOLD) {
         return result + ((5.0f * weightedElliottVoteSum) / softmaxVoteWeightSum) * stddev + avg;
     }
     return result + avg;
@@ -290,7 +312,8 @@ __global__ void kernel_nnedi_predictor_network_cuda(
     const int xbase = blockIdx.x * NNEDI_TILE_PIXELS_X;
     const int ybase = blockIdx.y * NNEDI_TILE_ROWS;
 
-    __shared__ Type patchPixels[LOCAL_Y * PRED_K];
+    // u8の32bitロードを保証する。各行もPRED_Kが4の倍数なら整列を保つ。
+    __shared__ __align__(4) Type patchPixels[LOCAL_Y * PRED_K];
     __shared__ unsigned short candidateQueue[NNEDI_TILE_MAX_CANDIDATES];
     __shared__ int candidatePrefix[NNEDI_TILE_MASK_COUNT];
     __shared__ int sumPart[LOCAL_Y * LOCAL_X];

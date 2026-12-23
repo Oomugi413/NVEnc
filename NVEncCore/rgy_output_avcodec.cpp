@@ -1161,23 +1161,33 @@ RGY_ERR RGYOutputAvcodec::InitVideo(const VideoInfo *videoOutputInfo, const Avco
     if (retm != RGY_ERR_NONE) {
         return retm;
     }
+    size_t rotationSize = 0;
+    std::unique_ptr<int32_t, RGYAVDeleter<int32_t>> displayMatrix(nullptr, RGYAVDeleter<int32_t>(av_freep));
+    const auto &dispRotation = prm->videoDispRotation;
+    if (dispRotation && *dispRotation != RGY_VIDEO_DISP_ROTATION_CLEAR) {
+        rotationSize = 9 * sizeof(int32_t);
+        displayMatrix.reset((int32_t *)av_malloc(rotationSize));
+        if (!displayMatrix) {
+            return RGY_ERR_MEMORY_ALLOC;
+        }
+        // ffmpegの-display_rotationと同じく、指定角度の正方向を反時計回りとする。
+        av_display_rotation_set(displayMatrix.get(), -(double)*dispRotation);
+    } else if (!dispRotation && prm->videoInputStream) {
+        displayMatrix = AVStreamGetSideData<int32_t>(prm->videoInputStream, AV_PKT_DATA_DISPLAYMATRIX, rotationSize);
+    }
+    if (displayMatrix) {
+        const auto rotation = dispRotation ? (double)*dispRotation : av_display_rotation_get(displayMatrix.get());
+        if (AVStreamAddSideData(m_Mux.video.streamOut, AV_PKT_DATA_DISPLAYMATRIX, displayMatrix, rotationSize) < 0) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to write the display matrix\n"));
+            return RGY_ERR_INVALID_CALL;
+        }
+        AddMessage(RGY_LOG_DEBUG, _T("%s display matrix, rotation %.2f degrees\n"), dispRotation ? _T("set") : _T("copied input"), rotation);
+    }
     if (prm->videoInputStream) {
         m_Mux.video.inputStreamTimebase = prm->videoInputStream->time_base;
         m_Mux.video.streamOut->disposition = prm->videoInputStream->disposition;
-        size_t side_data_size = 0;
-        auto side_data_rotation = AVStreamGetSideData<int>(prm->videoInputStream, AV_PKT_DATA_DISPLAYMATRIX, side_data_size);
-        if (side_data_rotation) {
-            auto rotation = av_display_rotation_get(side_data_rotation.get());
-            int err = AVStreamAddSideData(m_Mux.video.streamOut, AV_PKT_DATA_DISPLAYMATRIX, side_data_rotation, side_data_size);
-            if (err < 0) {
-                AddMessage(RGY_LOG_ERROR, _T("failed to copy rotation %d from input\n"), rotation);
-                return RGY_ERR_INVALID_CALL;
-            }
-            AddMessage(RGY_LOG_DEBUG, _T("copied rotation %d from input\n"), rotation);
-            side_data_rotation.reset();
-        }
         if (videoOutputInfo->codec == RGY_CODEC_AV1 && prm->hdrMetadataIn != nullptr) {
-            side_data_size = 0;
+            size_t side_data_size = 0;
             auto side_data_coll = AVStreamGetSideData<AVContentLightMetadata>(prm->videoInputStream, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, side_data_size);
             if (side_data_coll) {
                 AddMessage(RGY_LOG_DEBUG, _T("MaxCLL=%d, MaxFALL=%d\n"), side_data_coll->MaxCLL, side_data_coll->MaxFALL);
@@ -2017,6 +2027,24 @@ RGY_ERR RGYOutputAvcodec::InitAudio(AVMuxAudio *muxAudio, AVOutputStreamPrm *inp
             }
         }
         muxAudio->streamOut->codecpar->codec_tag = codectag;
+
+#if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
+        // mov/mp4 muxerはトレーラー書き出し時にチャンネルレイアウト未指定のPCMを拒否する。
+        // その結果、ストリームのないファイルが残るため、モノラル/ステレオには既定のレイアウトを設定し、それ以外はここでエラーにする。
+        if (auto& chLayout = muxAudio->streamOut->codecpar->ch_layout; channelLayoutOrderUnspec(&chLayout) && chLayout.nb_channels > 0) {
+            const int nbChannels = chLayout.nb_channels;
+            const auto codecName = avcodec_get_name(muxAudio->streamOut->codecpar->codec_id);
+            const auto muxerName = m_Mux.format.formatCtx->oformat->name;
+            if (nbChannels <= 2) {
+                av_channel_layout_default(&chLayout, nbChannels);
+            } else if (strncmp(codecName, "pcm_", 4) == 0 && (strcmp(muxerName, "mp4") == 0 || strcmp(muxerName, "mov") == 0)) {
+                AddMessage(RGY_LOG_ERROR, _T("cannot copy audio track #%d (%s, %d channels, unspecified channel layout) to %s output.\n"),
+                    trackID(muxAudio->inTrackId), char_to_tstring(codecName).c_str(), nbChannels, char_to_tstring(muxerName).c_str());
+                AddMessage(RGY_LOG_ERROR, _T("use --audio-codec to encode the track instead of copying it.\n"));
+                return RGY_ERR_UNSUPPORTED;
+            }
+        }
+#endif
 
         if (muxAudio->streamOut->codecpar->codec_id == AV_CODEC_ID_MP3) {
             if (   muxAudio->streamOut->codecpar->block_align == 1
@@ -3559,17 +3587,18 @@ RGY_ERR RGYOutputAvcodec::WriteNextFrame(RGYFrame *surface) {
         m_Mux.thread.thRawVideo->qPackets.push(pktFrame);
         SetEvent(m_Mux.thread.thRawVideo->heEventPktAdded);
     } else {
-        return VideoEncodeRawFrame(avframe.get());
+        return VideoEncodeRawFrame(avframe.release());
     }
     return RGY_ERR_NONE;
 }
 
 RGY_ERR RGYOutputAvcodec::VideoEncodeRawFrame(AVFrame *avframe) {
+    auto inputFrame = m_Mux.video.rawVideoFrame.getUnique(avframe);
     RGY_ERR result = RGY_ERR_NONE;
     // フレームをエンコーダーに送信
     bool frameSent = false;
     do {
-        auto ret = avcodec_send_frame(m_Mux.video.rawVideoCodecCtx.get(), avframe);
+        auto ret = avcodec_send_frame(m_Mux.video.rawVideoCodecCtx.get(), inputFrame.get());
         if (ret < 0) {
             if (ret == AVERROR(EAGAIN)) {
                 // エンコーダーが入力を受け付けない状態 - 出力を読み取ってから再試行
@@ -3578,18 +3607,16 @@ RGY_ERR RGYOutputAvcodec::VideoEncodeRawFrame(AVFrame *avframe) {
             } else if (ret == AVERROR_EOF) {
                 // エンコーダーがフラッシュされている
                 AddMessage(RGY_LOG_DEBUG, _T("Encoder has been flushed, no more frames can be sent.\n"));
-                m_Mux.video.rawVideoFrame.returnFree(&avframe);
                 return RGY_ERR_MORE_DATA; // フラッシュ中であることを示す
             } else {
                 AddMessage(RGY_LOG_ERROR, _T("Failed to send frame to raw video encoder: %s\n"), qsv_av_err2str(ret).c_str());
-                m_Mux.video.rawVideoFrame.returnFree(&avframe);
                 m_Mux.format.streamError = true;
                 return RGY_ERR_UNKNOWN;
             }
         } else {
             // フレームの送信が成功
             frameSent = true;
-            m_Mux.video.rawVideoFrame.returnFree(&avframe);
+            inputFrame.reset();
         }
     
         // 利用可能なパケットを全て取得

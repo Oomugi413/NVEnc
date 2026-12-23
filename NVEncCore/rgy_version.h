@@ -29,9 +29,9 @@
 #ifndef __RGY_CONFIG_H__
 #define __RGY_CONFIG_H__
 
-#define VER_FILEVERSION             0,9,40,0
-#define VER_STR_FILEVERSION          "9.40"
-#define VER_STR_FILEVERSION_TCHAR _T("9.40")
+#define VER_FILEVERSION             0,9,44,0
+#define VER_STR_FILEVERSION          "9.44"
+#define VER_STR_FILEVERSION_TCHAR _T("9.44")
 
 #if (defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__) || defined(__ARM_ARCH))
 #define BUILD_ARCH_STR _T("aarch64")
@@ -165,5 +165,50 @@ const char *get_encoder_version();
 #define ENABLE_NVSDKNGX            0
 #define ENABLE_INTERLACE_FROM_HWMEM 1
 #endif // #if defined(WIN32) || defined(WIN64)
+
+#ifndef ENABLE_PROBE_BUILD
+#define ENABLE_PROBE_BUILD 0
+#endif
+
+// 診断専用の1文を通常構成から取り除き、本体の処理を読みやすくする。
+#if ENABLE_PROBE_BUILD
+#define RGY_PROBE(...) __VA_ARGS__
+#else
+#define RGY_PROBE(...)
+#endif
+
+#if ENABLE_PROBE_BUILD
+// 診断では符号化の確認に不要な入力機能や外部ライブラリを省く。
+#undef ENABLE_LIBASS_SUBBURN
+#define ENABLE_LIBASS_SUBBURN 0
+#undef ENABLE_LIBPLACEBO
+#define ENABLE_LIBPLACEBO 0
+#undef ENABLE_LIBDOVI
+#define ENABLE_LIBDOVI 0
+#undef ENABLE_LIBHDR10PLUS
+#define ENABLE_LIBHDR10PLUS 0
+#undef ENABLE_VMAF
+#define ENABLE_VMAF 0
+#undef ENABLE_LIBVSHIP
+#define ENABLE_LIBVSHIP 0
+#undef ENABLE_ONNXRUNTIME
+#define ENABLE_ONNXRUNTIME 0
+#undef ENABLE_NVVFX
+#define ENABLE_NVVFX 0
+#undef ENABLE_NVOFFRUC
+#define ENABLE_NVOFFRUC 0
+#undef ENABLE_NVSDKNGX
+#define ENABLE_NVSDKNGX 0
+#undef ENABLE_AVISYNTH_READER
+#define ENABLE_AVISYNTH_READER 0
+#undef ENABLE_VAPOURSYNTH_READER
+#define ENABLE_VAPOURSYNTH_READER 0
+#undef ENABLE_AVI_READER
+#define ENABLE_AVI_READER 0
+#undef ENABLE_SM_READER
+#define ENABLE_SM_READER 0
+#undef ENABLE_NVRTC
+#define ENABLE_NVRTC 0
+#endif
 
 #endif //__RGY_CONFIG_H__

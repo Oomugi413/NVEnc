@@ -214,6 +214,50 @@ NVIDIA グラフィックドライバ 551.23
 今後の更新で設定ファイルの互換性がなくなるかもしれません。
 
 【メモ】
+2026.12.13 (9.44)
+- 表示回転メタデータを指定する--video-disp-rotationを追加。 ( #825 )
+- 各フレームを測ってHDR10+を付与する--dhdr10-genを追加。 ( #821 )
+- 近傍フレームの輝度統計からレベルとガンマを自動補正する--vpp-autolevelsを追加。
+- --vpp-nvvfx-framegenでBT.2020 NCLの10bit HLGに対応。 ( #818 )
+- --audとHDR10+を同時に使うとメタデータが前のアクセスユニットに入る問題を修正。 ( #819 )
+- --dynamic-rcのゾーンをチャンク単位へ渡す際の変換バグを修正。
+- --vpp-fft3dで白飛びが黒くなる問題を修正。 ( #823 )
+- --vpp-fft3dがFFTバッファを過剰に確保する問題を修正。 ( #822 )
+- チャンネルレイアウト未指定のPCMをmp4/movへ--audio-copyするとストリームのないファイルになる問題を修正。 ( #826 )
+- --avswの--trim開始が途中から始まるファイルで早すぎる問題を修正。 ( #824 )
+
+2026.11.29 (9.43)
+- NVVFXフレーム補間で高ビット深度のSDRがHDRと誤判定される問題を修正。
+
+2026.11.28 (9.42)
+- --vpp-resizeのngx-vsrで、Q4とStreaming Ultraを同一解像度で使えるように。 ( #816 )
+- --vpp-nvvfx-framegenに10bit HDR10入力対応を追加。 ( #811 )
+- --vpp-colorspaceのhdr2sdrにbt2446a-previewを追加。
+- --vpp-kfmを高速化し、GPUバッファ使用量を削減。
+- --vpp-degrainを高速化。
+- --vpp-rtgmcを高速化。
+- --vpp-afsを高速化。
+- libplacebo API 387に対応。
+- 使用するffmpegのライブラリを9.1に更新。
+- --vpp-afsの細かな不具合を修正。
+- --output-resが入力と同じとき--vpp-descale後のリサイズがスキップされる問題を修正。 ( #810 )
+- --vpp-frucのraw出力でバッファが枯渇する問題と、同期出力時の二重返却を修正。 ( #813 )
+
+2026.11.13 (9.41)
+- VPPフィルタのプレビューを可能に。(HWEncVppPreview)
+- --vpp-kfmを高速化。
+- --vpp-rtgmcのsearch prefilterを高速化。
+- --vpp-degrainを高速化。
+- - --seekをavi/avs/vpy読み込みに対応。
+- y4m/raw出力の書き出しを高速化。
+- --vpp-onnxのprovider=autoをTensorRT優先(使えなければCUDAへフォールバック)に変更。 ( #791 )
+- --vpp-afsと--vpp-kfm mode=24でのtimestamp出力を改善。
+- --vpp-afsで--avsync vfrや独自の--timebaseで時刻がずれる問題を修正。
+- --vpp-colorspaceでrangeと行列などを同時に変えるとno pathになる問題を修正。
+- flush中の中断で終了せずメモリが増え続ける問題を修正。
+- デコードスレッドが正常終了したときに「Decode thread is not responding」となる競合を修正。
+- GPUカウンタのスレッド終了処理を修正。 ( #809 )
+
 2026.10.31 (9.40)
 - --vpp-kfmの高速化。
 - --vpp-onnxでONNXの単一フレーム・マスク・複数フレームの前後処理をCUDAに統一。

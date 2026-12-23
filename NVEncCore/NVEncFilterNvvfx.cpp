@@ -37,6 +37,18 @@
 
 char *g_nvVFXSDKPath = nullptr;
 
+// Implemented alongside the existing GPU CSP kernels in NVEncFilterCrop.cu.
+// BT.2020 NCLのP010とRGB10A2を、伝達特性を変えずに相互変換する。
+#if ENABLE_NVVFX
+cudaError_t runNvvfxP010ToRGB10A2(
+    const uint8_t* y, const uint8_t* uv, int srcPitch,
+    uint8_t* rgb, int rgbPitch, int width, int height, bool fullrange, cudaStream_t stream);
+cudaError_t runNvvfxRGB10A2ToP010(
+    const uint8_t* rgb, int rgbPitch,
+    uint8_t* y, uint8_t* uv, int dstPitch,
+    int width, int height, bool fullrange, cudaStream_t stream);
+#endif
+
 #if ENABLE_NVVFX
 // Video Frame Generation (VFG) interface.
 // Not every nvVideoEffects.h shipped with the SDK carries these definitions,
@@ -107,6 +119,18 @@ RGY_ERR NVEncFilterNvvfxEffect::initEffect(const tstring& modelDir) {
 #else
     if (!m_effect) {
         AddMessage(RGY_LOG_DEBUG, _T("initEffect %s.\n"), m_effectName.c_str());
+        if (m_effectName == NVVFX_FX_DENOISING) {
+            // ONNX用と同名でも、学習済みエンジンの復元にはモデルに対応するTensorRTが必要。
+            // SDKが依存DLLを解決する前に読み込み、SDKと同じくプロセス終了まで保持する。
+            const auto trtPath = PathCombineS(getExeDir(), _T("nvvfx\\nvinfer_10.dll"));
+            if (rgy_file_exists(trtPath)) {
+                static const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> trt(RGY_LOAD_LIBRARY(trtPath.c_str()), FreeLibrary);
+                if (!trt) {
+                    AddMessage(RGY_LOG_ERROR, _T("Failed to load \"%s\".\n"), trtPath.c_str());
+                    return RGY_ERR_NVCV_LIBRARY;
+                }
+            }
+        }
         NvVFX_Handle effHandle = nullptr;
         auto err = err_to_rgy(NvVFX_CreateEffect(m_effectName.c_str(), &effHandle));
         if (err != RGY_ERR_NONE) {
@@ -568,7 +592,10 @@ tstring NVEncFilterParamNvvfxFrameGen::print() const {
 NVEncFilterNvvfxFrameGeneration::NVEncFilterNvvfxFrameGeneration() :
 #if ENABLE_NVVFX
     m_prevImg(),
+    m_hdrYuvIn(),
+    m_hdrYuvOut(),
 #endif
+    m_useRgb10a2(false),
     m_outFrameBuf(),
     m_targetFps(),
     m_prevTimestamp(-1),
@@ -593,8 +620,11 @@ int NVEncFilterNvvfxFrameGeneration::requiredOutputFrames() const {
 void NVEncFilterNvvfxFrameGeneration::close() {
     m_outFrameBuf.clear();
 #if ENABLE_NVVFX
+    m_hdrYuvIn.reset();
+    m_hdrYuvOut.reset();
     m_prevImg.reset();
 #endif
+    m_useRgb10a2 = false;
     NVEncFilterNvvfxEffect::close();
 }
 
@@ -687,6 +717,29 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen does not support interlaced input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
+    if (prm->vuiInfo.matrix == RGY_MATRIX_UNSPECIFIED) {
+        prm->vuiInfo.matrix = (CspMatrix)COLOR_VALUE_AUTO_RESOLUTION;
+    }
+    prm->vuiInfo.apply_auto(prm->vuiInfo, pParam->frameIn.height);
+    const auto& vui = prm->vuiInfo;
+    const auto inputCsp = pParam->frameIn.csp;
+    // 高ビット深度のSDRと区別するため、伝達特性で10bit経路を選ぶ。
+    const bool useRgb10a2 = vui.transfer == RGY_TRANSFER_ST2084 || vui.transfer == RGY_TRANSFER_ARIB_B67;
+    if (useRgb10a2) {
+        if (vui.matrix != RGY_MATRIX_BT2020_NCL || vui.colorprim != RGY_PRIM_BT2020) {
+            AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen PQ/HLG input requires BT.2020 primaries and BT.2020 NCL matrix.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        // デコーダーや前段フィルタが10bit 4:2:0をYV12_16に変換する場合がある。
+        if (inputCsp != RGY_CSP_P010 && inputCsp != RGY_CSP_YV12_10 && inputCsp != RGY_CSP_YV12_16) {
+            AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen unsupported PQ/HLG input CSP: %s (expected P010, YV12_10, or YV12_16).\n"), RGY_CSP_NAMES[inputCsp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+    }
+    if (useRgb10a2 && ((pParam->frameIn.width | pParam->frameIn.height) & 1)) {
+        AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen P010 requires even dimensions.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     if (pParam->frameIn.width != pParam->frameOut.width
         || pParam->frameIn.height != pParam->frameOut.height) {
         AddMessage(RGY_LOG_ERROR, _T("nvvfx-framegen does not change the resolution.\n"));
@@ -698,6 +751,11 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
     AddMessage(RGY_LOG_DEBUG, _T("GPU CC: %d.%d.\n"),
         prm->compute_capability.first, prm->compute_capability.second);
 
+    if (m_effect && m_useRgb10a2 != useRgb10a2) {
+        close();
+        m_param.reset();
+    }
+    m_useRgb10a2 = useRgb10a2;
     auto err = initEffect(prm->modelDir);
     if (err != RGY_ERR_NONE) {
         return err;
@@ -708,13 +766,14 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         return err;
     }
 
-    // VFG takes RGBA8 interleaved images. The base class provides m_srcImg and m_dstImg,
-    // m_prevImg is added here for the second (previous frame) input.
+    // SDRの高ビット深度フレームも、補間時はRGBA8に変換する。
+    const auto vfgFormat = m_useRgb10a2 ? NVCV_RGB10A2 : NVCV_RGBA;
+    const auto vfgType   = m_useRgb10a2 ? NVCV_P32 : NVCV_U8;
     if (!m_prevImg || (int)m_prevImg->width != pParam->frameIn.width || (int)m_prevImg->height != pParam->frameIn.height) {
         AddMessage(RGY_LOG_DEBUG, _T("Create nvvfx previous frame image %dx%d.\n"), pParam->frameIn.width, pParam->frameIn.height);
         m_prevImg = std::make_unique<NvCVImage>();
         err = err_to_rgy(NvCVImage_Alloc(m_prevImg.get(), pParam->frameIn.width, pParam->frameIn.height,
-            NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+            vfgFormat, vfgType, NVCV_CHUNKY, NVCV_GPU, 1));
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to allocate nvvfx previous frame image %dx%d: %s.\n"),
                 pParam->frameIn.width, pParam->frameIn.height, get_err_mes(err));
@@ -730,7 +789,7 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         AddMessage(RGY_LOG_DEBUG, _T("Create nvvfx input image %dx%d.\n"), pParam->frameIn.width, pParam->frameIn.height);
         m_srcImg = std::make_unique<NvCVImage>();
         err = err_to_rgy(NvCVImage_Alloc(m_srcImg.get(), pParam->frameIn.width, pParam->frameIn.height,
-            NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+            vfgFormat, vfgType, NVCV_CHUNKY, NVCV_GPU, 1));
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to allocate nvvfx input image %dx%d: %s.\n"),
                 pParam->frameIn.width, pParam->frameIn.height, get_err_mes(err));
@@ -746,7 +805,7 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         AddMessage(RGY_LOG_DEBUG, _T("Create nvvfx output image %dx%d.\n"), pParam->frameIn.width, pParam->frameIn.height);
         m_dstImg = std::make_unique<NvCVImage>();
         err = err_to_rgy(NvCVImage_Alloc(m_dstImg.get(), pParam->frameIn.width, pParam->frameIn.height,
-            NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 1));
+            vfgFormat, vfgType, NVCV_CHUNKY, NVCV_GPU, 1));
         if (err != RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to allocate nvvfx output image %dx%d: %s.\n"),
                 pParam->frameIn.width, pParam->frameIn.height, get_err_mes(err));
@@ -775,20 +834,74 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         return RGY_ERR_INVALID_PARAM;
     }
 
-    if (prm->vuiInfo.matrix == RGY_MATRIX_UNSPECIFIED) {
-        prm->vuiInfo.matrix = (CspMatrix)COLOR_VALUE_AUTO_RESOLUTION;
+    if (m_useRgb10a2 && pParam->frameIn.csp != RGY_CSP_P010) {
+        // Preserve high-depth samples while normalizing YV12_10 / YV12_16 to P010 on GPU.
+        auto filter = std::make_unique<NVEncFilterCspCrop>();
+        auto param = std::make_shared<NVEncFilterParamCrop>();
+        param->frameIn = pParam->frameIn;
+        param->frameOut = param->frameIn;
+        param->frameOut.csp = RGY_CSP_P010;
+        param->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_P010];
+        param->matrix = prm->vuiInfo.matrix;
+        param->baseFps = pParam->baseFps;
+        param->frameIn.mem_type = RGY_MEM_TYPE_GPU;
+        param->frameOut.mem_type = RGY_MEM_TYPE_GPU;
+        param->bOutOverwrite = false;
+        if ((sts = filter->init(param, m_pLog)) != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to initialize high-depth YV12-to-P010 conversion.\n"));
+            return sts;
+        }
+        m_srcCrop = std::move(filter);
     }
-    prm->vuiInfo.apply_auto(prm->vuiInfo, pParam->frameIn.height);
-    if (!m_srcCrop
+    if (m_useRgb10a2 && pParam->frameOut.csp != RGY_CSP_P010) {
+        // Convert generated P010 back to the downstream 10-bit frame format.
+        auto filter = std::make_unique<NVEncFilterCspCrop>();
+        auto param = std::make_shared<NVEncFilterParamCrop>();
+        param->frameIn = pParam->frameOut;
+        param->frameIn.csp = RGY_CSP_P010;
+        param->frameIn.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_P010];
+        param->frameOut = pParam->frameOut;
+        param->matrix = prm->vuiInfo.matrix;
+        param->baseFps = pParam->baseFps;
+        param->frameIn.mem_type = RGY_MEM_TYPE_GPU;
+        param->frameOut.mem_type = RGY_MEM_TYPE_GPU;
+        param->bOutOverwrite = false;
+        if ((sts = filter->init(param, m_pLog)) != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to initialize high-depth P010-to-YV12 conversion.\n"));
+            return sts;
+        }
+        m_dstCrop = std::move(filter);
+    }
+    if (m_useRgb10a2) {
+        const auto allocYuv = [&](std::unique_ptr<NvCVImage>& img) -> RGY_ERR {
+            if (!img) img = std::make_unique<NvCVImage>();
+            const auto status = err_to_rgy(NvCVImage_Alloc(img.get(),
+                pParam->frameIn.width, pParam->frameIn.height,
+                NVCV_YUV420, NVCV_U16, NVCV_NV12, NVCV_GPU, 1));
+            if (status == RGY_ERR_NONE) {
+                const auto range = vui.colorrange == RGY_COLORRANGE_FULL ? NVCV_FULL_RANGE : NVCV_VIDEO_RANGE;
+                img->colorspace = NVCV_2020 | range | NVCV_CHROMA_COSITED;
+            }
+            return status;
+        };
+        if ((sts = allocYuv(m_hdrYuvIn)) != RGY_ERR_NONE ||
+            (sts = allocYuv(m_hdrYuvOut)) != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to allocate P010 NvCVImage surfaces: %s.\n"), get_err_mes(sts));
+            return sts;
+        }
+    }
+    if (!m_useRgb10a2 && (!m_srcCrop
         || m_srcCrop->GetFilterParam()->frameIn.width  != pParam->frameIn.width
-        || m_srcCrop->GetFilterParam()->frameIn.height != pParam->frameIn.height) {
+        || m_srcCrop->GetFilterParam()->frameIn.height != pParam->frameIn.height)) {
         AddMessage(RGY_LOG_DEBUG, _T("Create input csp conversion filter.\n"));
         unique_ptr<NVEncFilterCspCrop> filter(new NVEncFilterCspCrop());
         shared_ptr<NVEncFilterParamCrop> paramCrop(new NVEncFilterParamCrop());
         paramCrop->frameIn = pParam->frameIn;
         paramCrop->frameOut = paramCrop->frameIn;
         paramCrop->frameOut.csp = RGY_CSP_RGB32;
-        paramCrop->matrix = prm->vuiInfo.matrix;
+        paramCrop->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_RGB32];
+        paramCrop->matrix = vui.matrix;
+        paramCrop->colorrange = vui.colorrange;
         paramCrop->baseFps = pParam->baseFps;
         paramCrop->frameIn.mem_type = RGY_MEM_TYPE_GPU;
         paramCrop->frameOut.mem_type = RGY_MEM_TYPE_GPU;
@@ -800,15 +913,17 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::init(shared_ptr<NVEncFilterParam> pPara
         m_srcCrop = std::move(filter);
         AddMessage(RGY_LOG_DEBUG, _T("created %s.\n"), m_srcCrop->GetInputMessage().c_str());
     }
-    if (!m_dstCrop
+    if (!m_useRgb10a2 && (!m_dstCrop
         || m_dstCrop->GetFilterParam()->frameOut.width  != pParam->frameOut.width
-        || m_dstCrop->GetFilterParam()->frameOut.height != pParam->frameOut.height) {
+        || m_dstCrop->GetFilterParam()->frameOut.height != pParam->frameOut.height)) {
         AddMessage(RGY_LOG_DEBUG, _T("Create output csp conversion filter.\n"));
         unique_ptr<NVEncFilterCspCrop> filter(new NVEncFilterCspCrop());
         shared_ptr<NVEncFilterParamCrop> paramCrop(new NVEncFilterParamCrop());
         paramCrop->frameIn = pParam->frameOut;
         paramCrop->frameIn.csp = RGY_CSP_RGB32;
-        paramCrop->matrix = prm->vuiInfo.matrix;
+        paramCrop->frameIn.bitdepth = RGY_CSP_BIT_DEPTH[RGY_CSP_RGB32];
+        paramCrop->matrix = vui.matrix;
+        paramCrop->colorrange = vui.colorrange;
         paramCrop->frameOut = pParam->frameOut;
         paramCrop->baseFps = pParam->baseFps;
         paramCrop->frameIn.mem_type = RGY_MEM_TYPE_GPU;
@@ -880,6 +995,49 @@ RGYFrameInfo *NVEncFilterNvvfxFrameGeneration::getNextOutFrame(RGYFrameInfo **pp
 
 #if ENABLE_NVVFX
 RGY_ERR NVEncFilterNvvfxFrameGeneration::convertToNvCVImage(const RGYFrameInfo *src, NvCVImage *dst, cudaStream_t stream) {
+    if (m_useRgb10a2) {
+        if (!m_hdrYuvIn) return RGY_ERR_INVALID_PARAM;
+        const RGYFrameInfo *input = src;
+        if (m_srcCrop) {
+            RGYFrameInfo cropInput = *src;
+            RGYFrameInfo *converted[1] = { nullptr };
+            int nConverted = 0;
+            const auto result = m_srcCrop->filter(&cropInput, converted, &nConverted, stream);
+            if (result != RGY_ERR_NONE || nConverted != 1 || !converted[0]) {
+                AddMessage(RGY_LOG_ERROR, _T("10-bit input conversion to P010 failed.\n"));
+                return result != RGY_ERR_NONE ? result : RGY_ERR_INVALID_PARAM;
+            }
+            input = converted[0];
+        }
+        if (input->csp != RGY_CSP_P010 || !input->ptr[0] || !input->ptr[1]) {
+            AddMessage(RGY_LOG_ERROR, _T("10-bit VFG input is not P010 after GPU conversion.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        const size_t rowBytes = size_t(input->width) * sizeof(uint16_t);
+        const int height = input->height;
+        const size_t pitch = size_t(m_hdrYuvIn->pitch);
+        auto status = cudaMemcpy2DAsync(m_hdrYuvIn->pixels, pitch,
+            input->ptr[0], input->pitch[0], rowBytes, height, cudaMemcpyDeviceToDevice, stream);
+        if (status == cudaSuccess)
+            status = cudaMemcpy2DAsync(static_cast<uint8_t*>(m_hdrYuvIn->pixels) + pitch * height, pitch,
+                input->ptr[1], input->pitch[1], rowBytes, height / 2, cudaMemcpyDeviceToDevice, stream);
+        if (status != cudaSuccess) {
+            AddMessage(RGY_LOG_ERROR, _T("P010 upload failed: %s.\n"), char_to_tstring(cudaGetErrorString(status)).c_str());
+            return RGY_ERR_INVALID_PARAM;
+        }
+        const auto kernelErr = runNvvfxP010ToRGB10A2(
+            static_cast<const uint8_t*>(m_hdrYuvIn->pixels),
+            static_cast<const uint8_t*>(m_hdrYuvIn->pixels) + pitch * height,
+            m_hdrYuvIn->pitch, static_cast<uint8_t*>(dst->pixels), dst->pitch,
+            input->width, input->height,
+            std::static_pointer_cast<NVEncFilterParamNvvfxFrameGen>(m_param)->vuiInfo.colorrange == RGY_COLORRANGE_FULL, stream);
+        if (kernelErr != cudaSuccess) {
+            AddMessage(RGY_LOG_ERROR, _T("P010 -> RGB10A2 CUDA kernel failed: %s.\n"),
+                char_to_tstring(cudaGetErrorString(kernelErr)).c_str());
+            return err_to_rgy(kernelErr);
+        }
+        return RGY_ERR_NONE;
+    }
     RGYFrameInfo srcImgInfo = m_srcCrop->GetFilterParam()->frameOut;
     srcImgInfo.singleAlloc = true;
     srcImgInfo.ptr[0] = (uint8_t *)dst->pixels;
@@ -921,7 +1079,50 @@ RGY_ERR NVEncFilterNvvfxFrameGeneration::genFrame(RGYFrameInfo *outFrame, const 
         return RGY_ERR_INVALID_PARAM;
     }
 
-    {
+    if (m_useRgb10a2) {
+        if (!m_hdrYuvOut || !outFrame->ptr[0] || !outFrame->ptr[1]) return RGY_ERR_INVALID_PARAM;
+        const size_t rowBytes = size_t(outFrame->width) * sizeof(uint16_t);
+        const int height = outFrame->height;
+        const size_t pitch = size_t(m_hdrYuvOut->pitch);
+        const auto kernelErr = runNvvfxRGB10A2ToP010(
+            static_cast<const uint8_t*>(m_dstImg->pixels), m_dstImg->pitch,
+            static_cast<uint8_t*>(m_hdrYuvOut->pixels),
+            static_cast<uint8_t*>(m_hdrYuvOut->pixels) + pitch * height,
+            m_hdrYuvOut->pitch, outFrame->width, outFrame->height,
+            std::static_pointer_cast<NVEncFilterParamNvvfxFrameGen>(m_param)->vuiInfo.colorrange == RGY_COLORRANGE_FULL, stream);
+        if (kernelErr != cudaSuccess) {
+            AddMessage(RGY_LOG_ERROR, _T("RGB10A2 -> P010 CUDA kernel failed: %s.\n"),
+                char_to_tstring(cudaGetErrorString(kernelErr)).c_str());
+            return err_to_rgy(kernelErr);
+        }
+        if (m_dstCrop) {
+            // Use the packed P010 GPU surface directly as the input to the CSP conversion.
+            RGYFrameInfo p010Frame = m_dstCrop->GetFilterParam()->frameIn;
+            p010Frame.mem_type = RGY_MEM_TYPE_GPU;
+            p010Frame.ptr[0] = static_cast<uint8_t*>(m_hdrYuvOut->pixels);
+            p010Frame.ptr[1] = p010Frame.ptr[0] + pitch * height;
+            p010Frame.pitch[0] = (int)pitch;
+            p010Frame.pitch[1] = (int)pitch;
+            RGYFrameInfo *converted[1] = { outFrame };
+            int nConverted = 0;
+            const auto result = m_dstCrop->filter(&p010Frame, converted, &nConverted, stream);
+            if (result != RGY_ERR_NONE || nConverted != 1 || !converted[0]) {
+                AddMessage(RGY_LOG_ERROR, _T("10-bit output conversion from P010 failed.\n"));
+                return result != RGY_ERR_NONE ? result : RGY_ERR_INVALID_PARAM;
+            }
+        } else {
+            auto status = cudaMemcpy2DAsync(outFrame->ptr[0], outFrame->pitch[0],
+                m_hdrYuvOut->pixels, pitch, rowBytes, height, cudaMemcpyDeviceToDevice, stream);
+            if (status == cudaSuccess)
+                status = cudaMemcpy2DAsync(outFrame->ptr[1], outFrame->pitch[1],
+                    static_cast<uint8_t*>(m_hdrYuvOut->pixels) + pitch * height, pitch,
+                    rowBytes, height / 2, cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) {
+                AddMessage(RGY_LOG_ERROR, _T("P010 output copy failed: %s.\n"), char_to_tstring(cudaGetErrorString(status)).c_str());
+                return RGY_ERR_INVALID_PARAM;
+            }
+        }
+    } else {
         RGYFrameInfo dstImgInfo = m_dstCrop->GetFilterParam()->frameIn;
         dstImgInfo.singleAlloc = true;
         dstImgInfo.ptr[0] = (uint8_t *)m_dstImg->pixels;

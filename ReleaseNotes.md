@@ -1,5 +1,53 @@
 # NVEnc Release Notes
 
+## 9.44
+
+- Add [--video-disp-rotation](./NVEncC_Options.en.md#--video-disp-rotation-autoclearint) to set display rotation metadata without rotating pixels. ( #825 )
+- Add [--dhdr10-gen](./NVEncC_Options.en.md#--dhdr10-gen) to measure each frame and insert HDR10+ metadata. ( #821 )
+- Add [--vpp-autolevels](./NVEncC_Options.en.md#--vpp-autolevels-param1value1param2value2) to adjust levels and gamma from nearby-frame luminance statistics.
+- Add BT.2020 NCL 10-bit HLG input support to [--vpp-nvvfx-framegen](./NVEncC_Options.en.md#--vpp-nvvfx-framegen-param1value1param2value2). ( #818 )
+- Fix HDR10+ metadata being attached to the previous access unit when used with [--aud](./NVEncC_Options.en.md#--aud-h264hevc). ( #819 )
+- Fix [--dynamic-rc](./NVEncC_Options.en.md#--dynamic-rc-intintintintparam1value1param2value2) zones being dropped when passed to parallel chunks.
+- Fix [--vpp-fft3d](./NVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) turning clipped highlights black. ( #823 ) by @Talla
+- Fix [--vpp-fft3d](./NVEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) allocating FFT buffers several times too tall. ( #822 ) by @Talla
+- Fix [--audio-copy](./NVEncC_Options.en.md#--audio-copy-intstringintstring) of PCM with an unspecified channel layout to mp4/mov producing a file with no streams. ( #826 ) by @Talla
+- Fix [--trim](./NVEncC_Options.en.md#--trim-intintintintintint) starting too early with [--avsw](./NVEncC_Options.en.md#--avsw-string) on streams with open-GOP leading frames. ( #824 ) by @Talla
+
+## 9.43
+
+- Fix NVVFX Frame Generation incorrectly identifies high-bit-depth SDR buffers as HDR. ( #817 )
+
+## 9.42
+
+- Allow ngx-vsr quality 4 (Q4) and Streaming Ultra (23) at the same resolution as the input in [--vpp-resize](./NVEncC_Options.en.md#--vpp-resize-string-or-param1value1param2value2). ( #816 )
+- Add 10-bit HDR10 input support to [--vpp-nvvfx-framegen](./NVEncC_Options.en.md#--vpp-nvvfx-framegen-param1value1param2value2). ( #811 ) by @rampageX
+- Add `hdr2sdr=bt2446a-preview` to [--vpp-colorspace](./NVEncC_Options.en.md#--vpp-colorspace-param1value1param2value2).
+- Speed up [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) and reduce GPU buffer usage.
+- Speed up [--vpp-degrain](./NVEncC_Options.en.md#--vpp-degrain-param1value1).
+- Speed up [--vpp-rtgmc](./NVEncC_Options.en.md#--vpp-rtgmc-param1value1).
+- Speed up [--vpp-afs](./NVEncC_Options.en.md#--vpp-afs-param1value1param2value2).
+- Support libplacebo API 387.
+- Update FFmpeg libraries to 9.1.
+- Fix minor issues in [--vpp-afs](./NVEncC_Options.en.md#--vpp-afs-param1value1param2value2).
+- Fix [--vpp-descale](./NVEncC_Options.en.md#--vpp-descale-param1value1param2value2) skipping the following resize when [--output-res](./NVEncC_Options.en.md#--output-res-intxintstringstring) matches the input size. ( #810 )
+- Fix buffer exhaustion on raw output and a double return on synchronous output in [--vpp-fruc](./NVEncC_Options.en.md#--vpp-fruc-param1value1param2value2). ( #813 )
+
+## 9.41
+
+- Add VPP filter preview. ( With [HWEncVppPreview](https://github.com/rigaya/HWEncVppPreview) )
+- Add [--seek](./QSVEncC_Options.en.md#--seek-intintintint) support for avi/avs/vpy input.
+- Speed up [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
+- Speed up the search prefilter of [--vpp-rtgmc](./NVEncC_Options.en.md#--vpp-rtgmc-param1value1).
+- Speed up [--vpp-degrain](./NVEncC_Options.en.md#--vpp-degrain-param1value1).
+- Speed up y4m/raw output writes.
+- Prefer TensorRT for [--vpp-onnx](./NVEncC_Options.en.md#--vpp-onnx-param1value1param2value2) `provider=auto`, falling back to CUDA. ( #791 )
+- Improve timestamp output of [--vpp-afs](./NVEncC_Options.en.md#--vpp-afs-param1value1param2value2) and [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2) `mode=24`.
+- Fix [--vpp-afs](./NVEncC_Options.en.md#--vpp-afs-param1value1param2value2) timestamps drifting with [--avsync](./NVEncC_Options.en.md#--avsync-string) `vfr` or a custom [--timebase](./NVEncC_Options.en.md#--timebase-intint).
+- Fix [--vpp-colorspace](./NVEncC_Options.en.md#--vpp-colorspace-param1value1param2value2) reporting no path when range and matrix (or similar) change in the same stage.
+- Fix a hang and growing memory when aborting during pipeline flush.
+- Fix a race that reported "Decode thread is not responding" when the decode thread exited normally while waiting.
+- Fix forced termination of the GPU counter thread. ( #809 )
+
 ## 9.40
 
 - Speed up [--vpp-kfm](./NVEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
